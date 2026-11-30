@@ -179,6 +179,28 @@ check pass "mkdir -p build/out"
 want="rm-guard: use an absolute path for 'notes.md' (relative targets are denied)"
 got=$(run "rm -f notes.md" | jq -r '.hookSpecificOutput.permissionDecisionReason')
 [ "$got" = "$want" ] || { fail=1; printf 'FAIL reason: %s\n' "$got"; }
+# --- a quoted or escaped operator, or an empty operand, is an operand, never a separator (review M1, 2026-11-30)
+check deny 'rm -rf /tmp/x "" /workspaces/q'
+check deny "rm -rf /tmp/x '' /workspaces/q"
+check deny 'rm -rf /tmp/x ";" /workspaces/q'
+check deny "rm -rf /tmp/x ';' /workspaces/q"
+check deny "rm -rf /tmp/x '&&' /workspaces/q"
+check deny 'rm -rf /tmp/x "|" /workspaces/q'
+check deny "rm -rf /tmp/x '|' /workspaces/q"
+check deny 'rm -rf /tmp/x \; /workspaces/q'
+check deny "rm -rf /tmp/x \"${nl}\" /workspaces/q"
+check deny 'rm "" foo'
+check deny 'rm "&&" foo'
+check deny 'rm -rf "" /tmp/x'
+check deny 'rm -rf /tmp/x ""'
+check deny 'mv /tmp/a/b "" /workspaces/q'
+check ask "rm -rf /tmp/x \$'\\n' /workspaces/q"
+check ask "rm -rf /tmp/x \$';' /workspaces/q"
+check ask $'rm -rf /tmp/x  /workspaces/q'
+check pass 'git commit -m "a; b && c | d" && rm -rf /tmp/x/y'
+check pass 'rm -rf "/tmp/x/a;b"'
+check pass "find /tmp/x -name '*.pyc' -exec rm -f {} \;"
+check ask 'echo "a|b"; rm -rf /workspaces/q'
 # --- never allow
 [ -z "$(run "rm -rf /tmp/x/y" | jq -r 'select(.hookSpecificOutput.permissionDecision == "allow")')" ] || { fail=1; echo "FAIL: allow returned"; }
 [ "$fail" -eq 0 ] && echo "rm-guard: all cases OK"

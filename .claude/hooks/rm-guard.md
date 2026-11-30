@@ -28,6 +28,11 @@ options take values (`timeout -s KILL rm`, `env -u X rm`) asks when the command 
 after an `ln` or `cp -s` in the same command asks, and a cache target that is a symlink asks. A `$(mktemp ...)` result always asks (it is empty when mktemp
 fails, and later rebinding is hard to track). fd redirects (`2>&1`, `>/dev/null`) are removed before parsing.
 
+Quoted operators (2026-11-30, from the review of dotfiles#42): only an unquoted `;`, `&`, `|` or newline ends a
+command. Inside quotes or after a backslash they stay part of an operand, so `rm -rf /tmp/x ";" /workspaces/q` is
+checked as one `rm` with three operands. An empty operand (`""`, `''`) or one made only of those characters is
+denied: no real file has that name, and it was how a crafted command hid the operands after it.
+
 ## How it is built
 
 1. **Allow rules** in `~/.claude/settings.json`: `rm`, `rm -f`, `rm -r`, `rm -rf`, `rmdir` per scratch root, and
