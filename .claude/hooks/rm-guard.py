@@ -392,7 +392,9 @@ def main() -> None:
         # split at all. The narrow unparseable check below misses wrapped forms (`timeout 30 rm ...`) and guarded
         # commands in a later segment, so it must not be the fallback here.
         reason = "command contains a reserved character (U+E000 to U+E003); remove it"
-        reasons = [Deny(reason) if re.search(r"\b(rm|rmdir|mv)\b", command) else reason]
+        # Reason: quoting can split the name (`r\m`, `m''v`) and bash still runs it; test with quotes removed.
+        bare = re.sub(r"['\"\\]", "", command)
+        reasons = [Deny(reason) if re.search(r"\b(rm|rmdir|mv)\b", bare) else reason]
     elif (parsed := segments(command)) is None:
         # Reason: only an unparseable command that visibly starts a guarded segment is suspicious;
         # quotes or heredocs that merely mention the commands (commit messages, greps) pass through.
