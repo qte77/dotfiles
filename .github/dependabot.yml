@@ -11,7 +11,7 @@ updates:
     cooldown:
       default-days: 7
       # lint-md-links tracks qte77/.github main. Dependabot dates that pin's cooldown from the latest
-      # qte77/.github Release, so without this exclude each release holds the bump back (pilot).
+      # qte77/.github Release, so without this exclude each release holds the bump back.
       exclude:
         - "qte77/.github/.github/workflows/lint-md-links.yml"
     commit-message:
