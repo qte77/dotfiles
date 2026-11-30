@@ -1,0 +1,20 @@
+---
+# Dependabot: github-actions only (this repo has no package manifests with dependencies).
+# Cooldown: version updates skip releases younger than 7 days; security updates are not delayed.
+# No custom labels.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
+      # lint-md-links tracks qte77/.github main; a cooldown on a moving main skips every bump.
+      exclude:
+        - "qte77/.github/.github/workflows/lint-md-links.yml"
+    commit-message:
+      prefix: "chore(ci)"
+    groups:
+      github-actions:
+        patterns: ["*"]
