@@ -64,6 +64,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `.claude/hooks/rm-guard.py`: a relative `rm`, `rmdir` or `mv` target is now denied, whatever the
+  working directory, with the reason "use an absolute path for '<target>' (relative targets are
+  denied)", so Claude retries with an absolute path. The cwd and `cd` resolution for these targets
+  is gone. A relative tool-cache path (`node_modules`, `__pycache__` and the others) still passes,
+  and `~`, `$VAR`, backticks and globs still prompt. The hook still never allows.
 - Re-pinned the qte77/.github reusable workflow `lint-actions.yml` from v0.1.2 to the v0.1.3 tag commit: the called workflow is unchanged; the re-pin keeps every caller on one tag
 - `.claude/settings.json` sets `CLAUDE_CODE_AUTO_COMPACT_WINDOW` to `200000` instead of `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` `50`: the percentage applies to the auto-compact window, so with a 200K window set at user level the pair compacted at about 100K ([env vars](https://code.claude.com/docs/en/env-vars)).
 - Claude Code `.claude/settings.json` sets `BASH_MAX_OUTPUT_LENGTH` to `15000`
