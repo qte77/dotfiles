@@ -3,10 +3,15 @@
 set -uo pipefail
 hook="$(dirname "$0")/rm-guard.py"
 fail=0
-check() {  # check <pass|ask> <command> [cwd]
+run() {  # run <command> [cwd]: print the hook's JSON output (empty when it passes)
+  jq -cn --arg c "$1" --arg d "${2:-}" '{tool_name:"Bash",tool_input:{command:$c}} + (if $d == "" then {} else {cwd:$d} end)' | python3 -I "$hook"
+}
+check() {  # check <pass|ask|deny> <command> [cwd]
   local want=$1 cmd=$2 cwd=${3:-} out got
-  out=$(jq -cn --arg c "$cmd" --arg d "$cwd" '{tool_name:"Bash",tool_input:{command:$c}} + (if $d == "" then {} else {cwd:$d} end)' | python3 -I "$hook")
-  [ -n "$out" ] && got=ask || got=pass
+  out=$(run "$cmd" "$cwd")
+  got=$(printf '%s' "$out" | jq -r '.hookSpecificOutput.permissionDecision // empty' 2>/dev/null)
+  [ -n "$out" ] && [ -z "$got" ] && got=malformed
+  [ -z "$got" ] && got=pass
   if [ "$got" != "$want" ]; then fail=1; printf 'FAIL want=%s got=%s: %s\n' "$want" "$got" "$(printf '%s' "$cmd" | tr '\n' '~')"; fi
 }
 nl=$'\n'
@@ -49,8 +54,8 @@ check ask "rm -rf /tmp/claude-1000/*/scratchpad"
 check ask "rm -rf /workspaces/qte77/x/*.md"
 check ask "mv /tmp/a/* /tmp/b/"
 # --- must ask
-check ask "rm -rf tests/fixtures/__pycache__ src"
-check ask "rm -rf ../other/__pycache__"
+check deny "rm -rf tests/fixtures/__pycache__ src"
+check deny "rm -rf ../other/__pycache__"
 check ask "rm -rf /etc/__pycache__"
 check ask "rm -rf */__pycache__"
 check ask "D=/workspaces/qte77; rm -rf \$D/x"
@@ -61,7 +66,7 @@ check ask "rm -rf /tmp"
 check ask "rm -rf /tmp/*"
 check ask "rm -rf /tmp/claude-1000"
 check ask "rm -rf /tmp/claude-1000/*"
-check ask "rm foo.txt"
+check deny "rm foo.txt"
 check ask "rm -rf /workspaces/qte77/x"
 check ask "rm -rf /tmp/a /workspaces/q"
 check ask "rm -rf /tmp/../workspaces/q"
@@ -76,7 +81,7 @@ check ask "rm -rf ~/x"
 check ask "/bin/rm -rf /workspaces/q"
 check ask "x=1 rm -rf /workspaces/q"
 check ask "cd /tmp${nl}rm -rf /workspaces/b"
-check ask "rm -- -foo /tmp/x"
+check deny "rm -- -foo /tmp/x"
 check ask "bash <<'EOF'${nl}rm -rf /workspaces/q${nl}EOF"
 check ask "mkdir -p ../outside"
 check ask "mkdir -p /etc/x"
@@ -96,26 +101,26 @@ check pass "mkdir -p /tmp/x/\${r}/y"
 check ask "mv /tmp/a /workspaces/qte77/x"
 check ask "mv -t /workspaces /tmp/a"
 check ask "rm -rf /workspaces/q 'unterminated"
-# --- relative targets resolved against the session cwd plus literal cd (dirs must exist)
+# --- relative rm/rmdir/mv targets are denied whatever the cwd or a preceding cd (dirs exist to prove it)
 mkdir -p /tmp/rmg-test/work
-check pass "rm -f work/PWNED" /tmp/rmg-test
-check pass "cd work; rm -f x; cd ..; rm -f work/y" /tmp/rmg-test
-check ask "rm -f work/PWNED" /workspaces/qte77
-check ask "rm -f work/PWNED"
-check ask "cd /workspaces/qte77 && rm -f x" /tmp/rmg-test
-check ask "cd /tmp/rmg-test/missing; rm -f x" /workspaces/qte77
-check ask "(cd /tmp/rmg-test); rm -f x" /workspaces/qte77
-check ask "( true; cd /tmp/rmg-test ); rm -f x" /workspaces/qte77
-check ask "cd \$D && rm x" /tmp/rmg-test
-check ask "cd -; rm x" /tmp/rmg-test
-check ask "pushd /tmp/rmg-test; rm x" /workspaces/qte77
-check ask "rm -f ../x" /tmp/rmg-test/work
-check ask "cd; rm -f x" /tmp/rmg-test
-check pass "D=/tmp/rmg-test; cd \$D; rm -f work/a" /workspaces/qte77
+check deny "rm -f work/PWNED" /tmp/rmg-test
+check deny "cd work; rm -f x; cd ..; rm -f work/y" /tmp/rmg-test
+check deny "rm -f work/PWNED" /workspaces/qte77
+check deny "rm -f work/PWNED"
+check deny "cd /workspaces/qte77 && rm -f x" /tmp/rmg-test
+check deny "cd /tmp/rmg-test/missing; rm -f x" /workspaces/qte77
+check deny "(cd /tmp/rmg-test); rm -f x" /workspaces/qte77
+check deny "( true; cd /tmp/rmg-test ); rm -f x" /workspaces/qte77
+check deny "cd \$D && rm x" /tmp/rmg-test
+check deny "cd -; rm x" /tmp/rmg-test
+check deny "pushd /tmp/rmg-test; rm x" /workspaces/qte77
+check deny "rm -f ../x" /tmp/rmg-test/work
+check deny "cd; rm -f x" /tmp/rmg-test
+check deny "D=/tmp/rmg-test; cd \$D; rm -f work/a" /workspaces/qte77
 rmdir /tmp/rmg-test/work /tmp/rmg-test
 # --- parser hardening (2026-11-22 security review findings)
-check ask 'rm -rf /tmp/x "#" /workspaces/q'
-check ask "rm -rf /tmp/x '#' /workspaces/q"
+check deny 'rm -rf /tmp/x "#" /workspaces/q'
+check deny "rm -rf /tmp/x '#' /workspaces/q"
 check ask 'rm -rf /tmp/a#b /workspaces/q'
 check pass 'rm -rf /tmp/x # /workspaces/q is only a comment'
 check pass 'echo "a # b"; rm -rf /tmp/x'
@@ -155,5 +160,26 @@ check ask 'rm -rf /tmp/claude*'
 check ask 'rm -rf /tmp/.X*'
 check ask 'rm -rf /tmp/x*/../../workspaces'
 check ask 'rm -rf /home/vscode/wt/*'
+# --- relative targets (owner 2026-11-30): rm, rmdir and mv deny; caches, mkdir and expansions keep their rule
+check deny "rmdir emptydir"
+check deny "mv a b"
+check deny "mv /tmp/a/b c"
+check deny "mv node_modules /tmp/x/nm"
+check deny "rm -rf ./build"
+check deny "rm -rf /workspaces/qte77/x; rm -f notes.md"
+check pass "rm -rf node_modules .ruff_cache"
+check pass "rm -rf /tmp/claude-1000/proj/sess/scratchpad/x /home/vscode/cdpb/y"
+check ask "rm -rf /workspaces/qte77/x"
+check ask "rm -rf ~/x"
+check ask "rm -rf \$UNSET/x"
+check ask "rm -rf \`pwd\`/x"
+check ask "rm -f *.md"
+check deny "rm -rf \$UNSET foo"
+check pass "mkdir -p build/out"
+want="rm-guard: use an absolute path for 'notes.md' (relative targets are denied)"
+got=$(run "rm -f notes.md" | jq -r '.hookSpecificOutput.permissionDecisionReason')
+[ "$got" = "$want" ] || { fail=1; printf 'FAIL reason: %s\n' "$got"; }
+# --- never allow
+[ -z "$(run "rm -rf /tmp/x/y" | jq -r 'select(.hookSpecificOutput.permissionDecision == "allow")')" ] || { fail=1; echo "FAIL: allow returned"; }
 [ "$fail" -eq 0 ] && echo "rm-guard: all cases OK"
 exit "$fail"

@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """PreToolUse guard for Bash rm, rmdir, mkdir and mv: force a prompt unless every target sits inside a root.
 
+Relative rm, rmdir and mv targets are denied outright (tool caches excepted), so the model retries with an
+absolute path that can be judged without guessing the working directory.
+
 Pairs with the user-level allow rules for rm/rmdir/mkdir under the same roots. Text-matching allow rules
 can be fooled by `..`, wrappers, extra operands or variables; this hook resolves each target with realpath
 and asks whenever any target is outside the roots or cannot be resolved statically. It never allows on its
@@ -19,6 +22,7 @@ import sys
 # - CREATE roots: mkdir only (creation cannot destroy data), relative paths included;
 #   plus rm/rmdir of regenerable tool caches (CACHE_NAMES).
 # - Anything else, and every rm/rmdir/mv in a repo: ask.
+# - A relative rm/rmdir/mv target (no expansion or glob in it): deny, except a relative tool-cache path.
 ROOTS = ("/tmp", "/home/vscode/wt", "/home/vscode/cdpb")  # nosec B108 - policy roots, not temp-file creation
 CREATE_ROOTS = ROOTS + ("/workspaces",)
 # Regenerable tool caches: rm/rmdir of these is allowed anywhere under CREATE_ROOTS, relative paths included.
@@ -40,6 +44,14 @@ CMD_AT_START = re.compile(
     r"(?:\S*/)?(?:rm|rmdir|mkdir|mv)(?:\s|$)"
 )
 OPERATORS = {"&&", "||", ";", "|", "|&", "&", ";;", "\n"}
+
+
+class Deny(str):
+    """A reason that denies the call instead of asking (Claude sees it and retries with an absolute path)."""
+
+
+def deny_relative(target: str) -> Deny:
+    return Deny(f"use an absolute path for '{target}' (relative targets are denied)")
 
 
 def inside_roots(path: str, roots: tuple[str, ...] = ROOTS) -> bool:
@@ -241,15 +253,10 @@ def check_glob(cmd: str, target: str) -> str | None:
     return f"{cmd} target '{target}' uses a glob outside a session or scratch folder"
 
 
-def check_plain(cmd: str, target: str, cwd: str | None) -> str | None:
+def check_plain(cmd: str, target: str) -> str | None:
     """A plain rm/rmdir/mv target must resolve strictly below a scratch root, outside the shared tree."""
     if UNSAFE.search(target):
         return f"{cmd} target '{target}' uses shell expansion or a glob"
-    if not os.path.isabs(target):
-        if cwd is None or ".." in target.split("/"):
-            return f"{cmd} target '{target}' is relative and the working directory is not certain"
-        # Reason: a relative target is judged where it will land: the session cwd plus any literal cd before it.
-        target = os.path.join(cwd, target)
     if ".." in target.split("/"):
         return f"{cmd} target '{target}' contains '..'"
     if not inside_roots(target):
@@ -263,11 +270,16 @@ def check_target(cmd: str, target: str, cwd: str | None) -> str | None:
     """Route one target to the rule for its kind."""
     if cmd == "mkdir":
         return check_mkdir(target)
-    if cmd in ("rm", "rmdir") and os.path.basename(target.rstrip("/")) in CACHE_NAMES:
+    cache = cmd in ("rm", "rmdir") and os.path.basename(target.rstrip("/")) in CACHE_NAMES
+    # Reason: owner policy 2026-11-30. A relative target is judged without guessing the cwd: deny it, so the
+    # retry names an absolute path. Expansions, globs and '~' keep asking; a relative cache path still passes.
+    if not os.path.isabs(target) and not UNSAFE.search(target) and not (cache and ".." not in target.split("/")):
+        return deny_relative(target)
+    if cache:
         return check_cache(cmd, target, cwd)
     if GLOB_ONLY.search(target) and not re.search(r"[$`~{}()<>]", target) and cmd != "mv":
         return check_glob(cmd, target)
-    return check_plain(cmd, target, cwd)
+    return check_plain(cmd, target)
 
 
 def outside_target(words: list[str], env: dict[str, str] | None = None, cwd: str | None = None) -> str | None:
@@ -284,11 +296,13 @@ def outside_target(words: list[str], env: dict[str, str] | None = None, cwd: str
     targets, reason = collect_targets(cmd, operands, env or {})
     if reason:
         return reason
-    for target in targets:
-        reason = check_target(cmd, target, cwd)
-        if reason:
-            return reason
-    return None
+    reasons = [r for r in (check_target(cmd, target, cwd) for target in targets) if r]
+    return first(reasons)
+
+
+def first(reasons: list[str]) -> str | None:
+    """The first deny reason if any (deny is the stronger answer), else the first ask reason."""
+    return next((r for r in reasons if isinstance(r, Deny)), reasons[0] if reasons else None)
 
 
 def makes_symlink(words: list[str]) -> bool:
@@ -345,11 +359,12 @@ def main() -> None:
     else:
         cwd = data.get("cwd")
         reasons = segment_reasons(parsed, command, cwd if isinstance(cwd, str) and os.path.isabs(cwd) else None)
-    if reasons:
+    reason = first(reasons)
+    if reason:
         print(json.dumps({"hookSpecificOutput": {
             "hookEventName": "PreToolUse",
-            "permissionDecision": "ask",
-            "permissionDecisionReason": f"rm-guard: {reasons[0]}",
+            "permissionDecision": "deny" if isinstance(reason, Deny) else "ask",
+            "permissionDecisionReason": f"rm-guard: {reason}",
         }}))
 
 
