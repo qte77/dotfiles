@@ -196,7 +196,16 @@ check deny 'rm -rf /tmp/x ""'
 check deny 'mv /tmp/a/b "" /workspaces/q'
 check ask "rm -rf /tmp/x \$'\\n' /workspaces/q"
 check ask "rm -rf /tmp/x \$';' /workspaces/q"
-check ask $'rm -rf /tmp/x  /workspaces/q'
+# --- a stand-in character (U+E000 to U+E003) in the input: deny with rm/rmdir/mv, ask otherwise (review B1)
+check deny $'rm -rf /tmp/x \uE000 /workspaces/q'
+check deny $'timeout 30 rm -rf /tmp/x /workspaces/q \uE000'
+check deny $'echo \uE000; timeout 30 rm -rf /tmp/x /workspaces/q'
+check deny $'echo \'\uE000\' && nice -n 5 rm -rf /workspaces/q'
+check deny $'env -u X rm -rf /tmp/x/\uE001 /workspaces/q'
+check deny $'timeout 30 mv /tmp/a/b /workspaces/q \uE003'
+check deny $'rmdir /tmp/x/y \uE002'
+check ask $'mkdir -p /tmp/x/\uE000'
+check pass $'rm -rf /tmp/x/y # \uE000'
 check pass 'git commit -m "a; b && c | d" && rm -rf /tmp/x/y'
 check pass 'rm -rf "/tmp/x/a;b"'
 check pass "find /tmp/x -name '*.pyc' -exec rm -f {} \;"

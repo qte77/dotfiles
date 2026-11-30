@@ -387,8 +387,13 @@ def main() -> None:
     # Reason: shlex splits "2>&1" on '&' into a fake operator and operand; fd duplications and /dev/null
     # redirects never name a target, so remove them before lexing.
     command = FD_REDIRECT.sub(" ", command)
-    parsed = segments(command)
-    if parsed is None:
+    if any(c in RESTORE for c in command):
+        # Reason: a stand-in already in the input cannot be told from a protected operator, so the command is not
+        # split at all. The narrow unparseable check below misses wrapped forms (`timeout 30 rm ...`) and guarded
+        # commands in a later segment, so it must not be the fallback here.
+        reason = "command contains a reserved character (U+E000 to U+E003); remove it"
+        reasons = [Deny(reason) if re.search(r"\b(rm|rmdir|mv)\b", command) else reason]
+    elif (parsed := segments(command)) is None:
         # Reason: only an unparseable command that visibly starts a guarded segment is suspicious;
         # quotes or heredocs that merely mention the commands (commit messages, greps) pass through.
         lines = (part.strip() for part in SEPARATORS.split(command))

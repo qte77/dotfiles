@@ -32,6 +32,8 @@ Quoted operators (2026-11-30, from the review of dotfiles#42): only an unquoted 
 command. Inside quotes or after a backslash they stay part of an operand, so `rm -rf /tmp/x ";" /workspaces/q` is
 checked as one `rm` with three operands. An empty operand (`""`, `''`) or one made only of those characters is
 denied: no real file has that name, and it was how a crafted command hid the operands after it.
+The parser marks quoted operators with the private-use characters U+E000 to U+E003, so a command that already
+contains one is not parsed: it is denied when it names `rm`, `rmdir` or `mv`, and asks otherwise.
 
 ## How it is built
 
