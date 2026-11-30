@@ -108,9 +108,41 @@ def strip_comments(command: str) -> str:
     return "".join(out)
 
 
+# Reason: shlex returns a quoted ";" or "&&" (and an escaped \;) as the same text as a real operator. Operator
+# characters inside quotes or after a backslash are swapped for private-use stand-ins before lexing and swapped
+# back afterwards, so only an unquoted operator can end a segment.
+PROTECT = {c: chr(0xE000 + i) for i, c in enumerate(";&|\n")}
+RESTORE = {v: k for k, v in PROTECT.items()}
+
+
+def protect_operators(command: str) -> str:
+    """Swap ;&| and newline inside quotes or after a backslash for stand-ins (same quote rules as strip_comments)."""
+    out, quote, i, n = [], "", 0, len(command)
+    while i < n:
+        ch = command[i]
+        if ch == "\\" and quote != "'" and i + 1 < n:
+            out.append(ch + PROTECT.get(command[i + 1], command[i + 1]))
+            i += 2
+            continue
+        if quote:
+            if ch == quote:
+                quote = ""
+                out.append(ch)
+            else:
+                out.append(PROTECT.get(ch, ch))
+        else:
+            if ch in "'\"":
+                quote = ch
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def segments(command: str) -> list[list[str]] | None:
-    """Split into command word lists on shell operators, respecting quotes; None when unparseable."""
-    lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|\n")
+    """Split into command word lists on unquoted shell operators; None when unparseable."""
+    if any(c in RESTORE for c in command):
+        return None  # Reason: a stand-in already in the input could not be told from a protected operator.
+    lexer = shlex.shlex(protect_operators(command), posix=True, punctuation_chars=";&|\n")
     lexer.whitespace = " \t\r"
     lexer.whitespace_split = True
     lexer.commenters = ""
@@ -120,10 +152,11 @@ def segments(command: str) -> list[list[str]] | None:
         return None
     out: list[list[str]] = [[]]
     for token in tokens:
-        if token in OPERATORS or set(token) <= set(";&|\n"):
+        # Reason: an empty token ("" or '') is an operand; set("") <= anything would make it a separator.
+        if token in OPERATORS or token and set(token) <= set(";&|\n"):
             out.append([])
         else:
-            out[-1].append(token)
+            out[-1].append("".join(RESTORE.get(c, c) for c in token))
     return [words for words in out if words]
 
 
@@ -185,6 +218,10 @@ def collect_targets(cmd: str, operands: list[str], env: dict[str, str]) -> tuple
     """Return the expanded non-option operands, or a reason when an operand cannot be judged."""
     targets, options_done = [], False
     for word in operands:
+        # Reason: an empty or operator-only operand is never a real file name; it is how a crafted command hides
+        # the operands after it from a parser, so deny it outright.
+        if word == "" or set(word) <= set(";&|\n"):
+            return [], Deny(f"{cmd} operand '{word}' is empty or a quoted shell operator")
         if any(ord(c) < 32 for c in word):
             return [], f"{cmd} operand contains a control character"
         if NULL_REDIRECT.match(word):
@@ -350,8 +387,15 @@ def main() -> None:
     # Reason: shlex splits "2>&1" on '&' into a fake operator and operand; fd duplications and /dev/null
     # redirects never name a target, so remove them before lexing.
     command = FD_REDIRECT.sub(" ", command)
-    parsed = segments(command)
-    if parsed is None:
+    if any(c in RESTORE for c in command):
+        # Reason: a stand-in already in the input cannot be told from a protected operator, so the command is not
+        # split at all. The narrow unparseable check below misses wrapped forms (`timeout 30 rm ...`) and guarded
+        # commands in a later segment, so it must not be the fallback here.
+        reason = "command contains a reserved character (U+E000 to U+E003); remove it"
+        # Reason: quoting can split the name (`r\m`, `m''v`) and bash still runs it; test with quotes removed.
+        bare = re.sub(r"['\"\\]", "", command)
+        reasons = [Deny(reason) if re.search(r"\b(rm|rmdir|mv)\b", bare) else reason]
+    elif (parsed := segments(command)) is None:
         # Reason: only an unparseable command that visibly starts a guarded segment is suspicious;
         # quotes or heredocs that merely mention the commands (commit messages, greps) pass through.
         lines = (part.strip() for part in SEPARATORS.split(command))

@@ -179,6 +179,42 @@ check pass "mkdir -p build/out"
 want="rm-guard: use an absolute path for 'notes.md' (relative targets are denied)"
 got=$(run "rm -f notes.md" | jq -r '.hookSpecificOutput.permissionDecisionReason')
 [ "$got" = "$want" ] || { fail=1; printf 'FAIL reason: %s\n' "$got"; }
+# --- a quoted or escaped operator, or an empty operand, is an operand, never a separator (review M1, 2026-11-30)
+check deny 'rm -rf /tmp/x "" /workspaces/q'
+check deny "rm -rf /tmp/x '' /workspaces/q"
+check deny 'rm -rf /tmp/x ";" /workspaces/q'
+check deny "rm -rf /tmp/x ';' /workspaces/q"
+check deny "rm -rf /tmp/x '&&' /workspaces/q"
+check deny 'rm -rf /tmp/x "|" /workspaces/q'
+check deny "rm -rf /tmp/x '|' /workspaces/q"
+check deny 'rm -rf /tmp/x \; /workspaces/q'
+check deny "rm -rf /tmp/x \"${nl}\" /workspaces/q"
+check deny 'rm "" foo'
+check deny 'rm "&&" foo'
+check deny 'rm -rf "" /tmp/x'
+check deny 'rm -rf /tmp/x ""'
+check deny 'mv /tmp/a/b "" /workspaces/q'
+check ask "rm -rf /tmp/x \$'\\n' /workspaces/q"
+check ask "rm -rf /tmp/x \$';' /workspaces/q"
+# --- a stand-in character (U+E000 to U+E003) in the input: deny with rm/rmdir/mv, ask otherwise (review B1)
+check deny $'rm -rf /tmp/x \uE000 /workspaces/q'
+check deny $'timeout 30 rm -rf /tmp/x /workspaces/q \uE000'
+check deny $'echo \uE000; timeout 30 rm -rf /tmp/x /workspaces/q'
+check deny $'echo \'\uE000\' && nice -n 5 rm -rf /workspaces/q'
+check deny $'env -u X rm -rf /tmp/x/\uE001 /workspaces/q'
+check deny $'timeout 30 mv /tmp/a/b /workspaces/q \uE003'
+check deny $'rmdir /tmp/x/y \uE002'
+check ask $'mkdir -p /tmp/x/\uE000'
+check deny $'mkdir -p /tmp/x; r\\m notes.md \uE000'
+check deny $'mkdir -p /tmp/x \uE000; m\'\'v a b'
+check deny $'r\\m -rf /tmp/x /workspaces/q \uE000 && mkdir /tmp/x'
+check deny $'mkdir -p /tmp/x; rmd\\ir /tmp/x/y \uE001'
+check deny $'rm -rf /tmp/x \'\uE000'
+check pass $'rm -rf /tmp/x/y # \uE000'
+check pass 'git commit -m "a; b && c | d" && rm -rf /tmp/x/y'
+check pass 'rm -rf "/tmp/x/a;b"'
+check pass "find /tmp/x -name '*.pyc' -exec rm -f {} \;"
+check ask 'echo "a|b"; rm -rf /workspaces/q'
 # --- never allow
 [ -z "$(run "rm -rf /tmp/x/y" | jq -r 'select(.hookSpecificOutput.permissionDecision == "allow")')" ] || { fail=1; echo "FAIL: allow returned"; }
 [ "$fail" -eq 0 ] && echo "rm-guard: all cases OK"

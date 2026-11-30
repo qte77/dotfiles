@@ -137,3 +137,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   symlink with a regular file and silently breaks the link on first write (see
   qte77/claude-code-plugins#199 failure mode 1). Now seeded once via no-clobber copy instead;
   `~/.claude/hooks` stays a symlink since directories aren't affected by this failure mode.
+
+### Security
+
+- `.claude/hooks/rm-guard.py`: a quoted or backslash-escaped `;`, `&&`, `|` or newline, or an empty
+  operand (`""`), no longer ends the command for the parser. Before, a command such as
+  `rm -rf /tmp/x ";" /workspaces/q` was checked only up to that operand and passed with no prompt.
+  Such operands are now denied, and every operand after them is checked. A command that already
+  contains one of the parser's stand-in characters (U+E000 to U+E003) is denied when it names `rm`,
+  `rmdir` or `mv`, and asks otherwise. Cases added to `rm-guard-test.sh`.
