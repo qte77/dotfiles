@@ -57,6 +57,36 @@ in the script) into the user site of uv's managed Python 3.13 with `uv pip insta
   behaviour above was read from plugin version 2.0.21; the first Codespace rebuild with these
   dotfiles is the live check.
 
+### SessionStart due-check
+
+`.claude/hooks/due-check.py` reminds about recurring tasks at session start, only in the project a
+task belongs to. `.claude/settings.json` wires it for `startup`, `resume` and `clear`, not for
+`compact`. It reads the tasks from `~/.claude/due-check.json` and nowhere else, so a cloned repo
+cannot add reminders. Without that file it prints nothing.
+
+```json
+{"checks": [{"name": "weekly-report", "project_dir": "/workspaces/example",
+             "every_days": 7, "message": "The weekly report is due."}]}
+```
+
+- `name`: lowercase letters, digits and hyphens; it names the stamp file
+  `~/.claude/dotfiles-state/due-check/<name>`.
+- `project_dir`: absolute path, compared with the session's `CLAUDE_PROJECT_DIR` (or the `cwd` on
+  stdin) after resolving symlinks.
+- `every_days`: whole number, at least 1.
+- `message`: the reminder text.
+
+A task is due when its stamp date is `every_days` or more days old, or when the stamp is missing,
+not `YYYY-MM-DD`, or in the future. Due tasks print as SessionStart JSON (shown to you and added to
+Claude's context), with the stamp path to write today's date to when done. The stamp's own text is
+never printed. A broken config prints one warning line; the hook always exits 0. In a Codespace,
+`~/.claude` lives under `/workspaces`, so stamps survive a rebuild.
+
+Existing machines keep their own `settings.json` (copied no-clobber), so the wiring above reaches
+only new installs; add the `SessionStart` entry by hand elsewhere.
+
+Tests: `uv run --no-project --with pytest pytest tests`.
+
 ### Project scaffolding
 
 These files are not deployed to `~/` — they exist as templates for copying into new projects (manually or via CC workspace plugins):
