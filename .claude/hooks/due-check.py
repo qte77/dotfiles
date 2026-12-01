@@ -10,8 +10,11 @@ repo cannot put text into the session context):
 Each check has a stamp file ~/.claude/dotfiles-state/due-check/<name> holding the date it was last
 done (YYYY-MM-DD). A check is due when that date is `every_days` or more days ago, or when the stamp
 is missing or unreadable. Due checks for the session's project are printed as SessionStart JSON;
-checks for other projects stay silent. The stamp text is never echoed. Always exits 0; a broken config
-gives one warning line. Policy and wiring: README "SessionStart due-check".
+checks for other projects stay silent. The stamp text is never echoed. A message may be at most
+MAX_MESSAGE characters, and the printed list is cut to MAX_OUTPUT characters, below Claude Code's
+10,000-character cap on hook output strings. The hook writes nothing; the reminder says to create the
+stamp directory. Always exits 0; a broken config gives one warning line. Policy and wiring: README
+"SessionStart due-check".
 """
 
 import datetime
@@ -26,6 +29,8 @@ STATE_DIR = pathlib.Path.home() / ".claude" / "dotfiles-state" / "due-check"
 NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 STAMP = re.compile(r"\d{4}-\d{2}-\d{2}")
 FIELDS = {"name", "project_dir", "every_days", "message"}
+MAX_MESSAGE = 500
+MAX_OUTPUT = 9000
 
 
 class ConfigError(ValueError):
@@ -59,6 +64,10 @@ def parse_config(text):
             raise ConfigError(f"check {i}: project_dir must be an absolute path")
         if not isinstance(c["message"], str) or not c["message"].strip():
             raise ConfigError(f"check {i}: message must be non-empty text")
+        if len(c["message"]) > MAX_MESSAGE:
+            raise ConfigError(
+                f"check {i}: message must be at most {MAX_MESSAGE} characters"
+            )
     return checks
 
 
@@ -91,9 +100,27 @@ def due_messages(checks, project_dir, today, state_dir):
         when = last.isoformat() if last else "never"
         out.append(
             f"{c['message'].strip()} (last done: {when}; every {c['every_days']} days; "
-            f"when done, write the date as YYYY-MM-DD to {stamp})"
+            f"when done, create {state_dir} if it is missing and write the date as YYYY-MM-DD "
+            f"to {stamp})"
         )
     return out
+
+
+def join_capped(msgs, limit=MAX_OUTPUT):
+    """The messages one per line, cut to whole messages so the text stays within `limit`."""
+    shown = []
+    size = 0
+    for i, m in enumerate(msgs):
+        rest = len(msgs) - i - 1
+        tail = f"\n({rest} more due checks not shown)" if rest else ""
+        if size + len(m) + 1 + len(tail) > limit:
+            break
+        shown.append(m)
+        size += len(m) + 1
+    hidden = len(msgs) - len(shown)
+    if hidden:
+        shown.append(f"({hidden} more due checks not shown)")
+    return "\n".join(shown)
 
 
 def session_project_dir():
@@ -135,7 +162,7 @@ def main():
         return
     msgs = due_messages(checks, project, datetime.date.today(), STATE_DIR)
     if msgs:
-        emit("\n".join(msgs))
+        emit(join_capped(msgs))
 
 
 if __name__ == "__main__":
