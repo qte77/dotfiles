@@ -79,6 +79,6 @@ done
 # Claude Agent SDK for the security-guidance plugin hooks, pinned, into the user site of the
 # uv-managed Python 3.13 (see the script header). Non-fatal: a failure only prints a warning.
 bash "$DOTFILES_DIR/scripts/install-agent-sdk.sh" ||
-  echo "warning: agent SDK not installed; re-run install.sh or scripts/install-agent-sdk.sh" >&2
+  echo "warning: agent SDK not installed; re-run install.sh or bash scripts/install-agent-sdk.sh" >&2
 
 echo "Dotfiles installed from $DOTFILES_DIR"

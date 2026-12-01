@@ -39,12 +39,17 @@ in the script) into the user site of uv's managed Python 3.13 with `uv pip insta
 
 - It skips, with a one-line reason, when uv is missing, when uv has no managed Python 3.13, when
   the `python3.13` on `PATH` is a different interpreter, when the user site is disabled, or when
-  the SDK already imports. It never installs a Python and never touches the system Python.
+  the pinned version already imports. It never installs a Python and never touches the system
+  Python.
 - A failed install prints a warning; the rest of `install.sh` still runs.
 - The SDK and its dependencies take several hundred MiB (the plugin's own SDK venv was about
   440 MiB on a Codespace); `--no-cache` keeps uv from storing a second copy.
-- A pin bump does not upgrade a machine where the SDK already imports; remove the old install
-  from the user site first.
+- Another installed SDK version is replaced by the pin, so a pin bump upgrades on the next
+  `install.sh` run. A pinned install whose metadata is present but that no longer imports (for
+  example after an interrupted install) is installed again with `--reinstall`.
+- uv config files are ignored (`--no-config`), both in the directory `install.sh` runs in and
+  your own (`~/.config/uv/uv.toml`), so the install always uses uv's defaults (PyPI). Only the SDK itself is pinned; its dependencies resolve to their newest
+  matching versions at install time.
 - If uv or its managed Python 3.13 only arrives after dotfiles ran, run `install.sh` again. In a
   polyforge Codespace that is `make setup_dotfiles` after the first attach.
 - Unverified: which setup step creates the `python3.13` link in `~/.local/bin` on a fresh

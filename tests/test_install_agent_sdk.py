@@ -1,8 +1,10 @@
 """Behaviour of scripts/install-agent-sdk.sh (run: uv run --no-project --with pytest pytest tests).
 
 `uv` and `python3.13` are shell stubs in tmp_path; nothing is downloaded or installed. Each stub
-appends its argv to calls.log. The python stub "imports" the SDK only once the uv stub has run a
-successful `pip install` (it creates installed.flag), so the post-install check is exercised too.
+appends its argv to calls.log. A successful stub `pip install` writes the requested version to
+installed.flag; the python stub answers the script's SDK probe from that file (or from
+STUB_SDK_VERSION / STUB_SDK_BROKEN before any install), so the post-install check is exercised too.
+The probe itself runs on a real interpreter in its own tests.
 """
 
 import pathlib
@@ -18,24 +20,34 @@ SYSTEM_PATH = "/usr/bin:/bin"
 
 UV_STUB = r"""#!/bin/bash
 echo "uv $*" >> "$STUB_DIR/calls.log"
-if [[ "$1 $2" == "python find" ]]; then
+if [[ "$1 $2 $3" == "python find --no-config" ]]; then
   [[ -n "${STUB_MANAGED:-}" ]] || exit 2
   echo "$STUB_MANAGED"
   exit 0
 fi
-if [[ "$1 $2" == "pip install" ]]; then
-  [[ "${STUB_PIP_RC:-0}" == 0 && -z "${STUB_PIP_NOOP:-}" ]] && touch "$STUB_DIR/installed.flag"
+if [[ "$1 $2 $3" == "pip install --no-config" ]]; then
+  want="${*: -1}"
+  [[ "${STUB_PIP_RC:-0}" == 0 && -z "${STUB_PIP_NOOP:-}" ]] &&
+    echo "${want#claude-agent-sdk==}" > "$STUB_DIR/installed.flag"
   exit "${STUB_PIP_RC:-0}"
 fi
 exit 99
 """
 
 PY_STUB = r"""#!/bin/bash
-echo "python3.13 $*" >> "$STUB_DIR/calls.log"
+echo "python3.13 ${*//$'\n'/ }" >> "$STUB_DIR/calls.log"
 case "$*" in
   *"import claude_agent_sdk"*)
-    [[ -n "${STUB_SDK_PRESENT:-}" || -e "$STUB_DIR/installed.flag" ]] && exit 0
-    exit 1 ;;
+    pin="${*: -1}"
+    if [[ -e "$STUB_DIR/installed.flag" ]]; then
+      have="$(cat "$STUB_DIR/installed.flag")"
+    else
+      have="${STUB_SDK_VERSION:-}"
+      [[ -n "${STUB_SDK_BROKEN:-}" && "$have" == "$pin" ]] && exit 1
+    fi
+    [[ -n "$have" ]] || exit 4
+    [[ "$have" == "$pin" ]] || exit 5
+    exit 0 ;;
   *getusersitepackages*)
     [[ -n "${STUB_NO_USER_SITE:-}" ]] && exit 3
     echo "$STUB_DIR/user-site"
@@ -98,7 +110,7 @@ def test_installs_the_pinned_sdk_into_the_user_site_of_the_managed_python(tmp_pa
     assert r.returncode == 0, r.stderr
     managed = tmp_path / "bin" / "python3.13"
     assert pip_calls(calls) == [
-        f"uv pip install --no-cache --link-mode=copy --python {managed} "
+        f"uv pip install --no-config --no-cache --link-mode=copy --python {managed} "
         f"--target {tmp_path}/user-site claude-agent-sdk=={pinned_version()}"
     ]
     # Reason: the import check after the install must run, not just the pip call.
@@ -115,10 +127,47 @@ def test_second_run_is_a_no_op(tmp_path):
     assert "already" in r.stdout
 
 
-def test_skips_when_the_sdk_already_imports(tmp_path):
-    r, calls = run(tmp_path, STUB_SDK_PRESENT="1")
+def test_skips_when_the_pinned_sdk_already_imports(tmp_path):
+    r, calls = run(tmp_path, STUB_SDK_VERSION=pinned_version())
     assert r.returncode == 0, r.stderr
     assert pip_calls(calls) == []
+    assert pinned_version() in r.stdout
+
+
+def test_replaces_another_installed_version_with_the_pin(tmp_path):
+    r, calls = run(tmp_path, STUB_SDK_VERSION="0.0.1")
+    assert r.returncode == 0, r.stderr
+    (call,) = pip_calls(calls)
+    assert call.endswith(f"claude-agent-sdk=={pinned_version()}")
+    assert "--reinstall" not in call
+
+
+def test_reinstalls_a_pinned_sdk_that_no_longer_imports(tmp_path):
+    r, calls = run(tmp_path, STUB_SDK_VERSION=pinned_version(), STUB_SDK_BROKEN="1")
+    assert r.returncode == 0, r.stderr
+    (call,) = pip_calls(calls)
+    assert " --reinstall " in call
+
+
+def test_a_reinstall_that_does_not_repair_exits_non_zero(tmp_path):
+    r, calls = run(
+        tmp_path,
+        STUB_SDK_VERSION=pinned_version(),
+        STUB_SDK_BROKEN="1",
+        STUB_PIP_NOOP="1",
+    )
+    assert len(pip_calls(calls)) == 1
+    assert r.returncode != 0
+    assert "warning" in r.stderr
+
+
+def test_every_uv_call_ignores_uv_config_files(tmp_path):
+    # Reason: a uv.toml or pyproject.toml in the directory install.sh runs in must not change
+    # the index or other install settings.
+    _, calls = run(tmp_path)
+    uv_calls = [c for c in calls if c.startswith("uv ")]
+    assert len(uv_calls) == 2
+    assert all(c.split()[3] == "--no-config" for c in uv_calls)
 
 
 def test_skips_without_uv(tmp_path):
@@ -223,3 +272,46 @@ def test_user_site_probe_reports_the_user_site_or_exits_when_disabled(tmp_path):
     )
     assert off.returncode == 3
     assert off.stdout == ""
+
+
+def sdk_probe():
+    m = re.search(r"^SDK_PROBE='(.*?)'$", SCRIPT.read_text(), re.S | re.M)
+    assert m, "SDK probe not found in the script"
+    return m.group(1)
+
+
+def fake_sdk(root, version, *, importable=True):
+    # Reason: a dist-info with METADATA is what importlib.metadata reads; the package dir is what
+    # `import` needs. Leaving the package out models an install that kept only its metadata.
+    dist = root / f"claude_agent_sdk-{version}.dist-info"
+    dist.mkdir(parents=True)
+    (dist / "METADATA").write_text(
+        f"Metadata-Version: 2.1\nName: claude-agent-sdk\nVersion: {version}\n"
+    )
+    if importable:
+        (root / "claude_agent_sdk").mkdir()
+        (root / "claude_agent_sdk" / "__init__.py").write_text("")
+
+
+@pytest.mark.parametrize(
+    ("installed", "importable", "expected"),
+    [(None, True, 4), ("0.0.1", True, 5), ("PIN", True, 0), ("PIN", False, 1)],
+)
+def test_sdk_probe_on_a_real_interpreter(tmp_path, installed, importable, expected):
+    python = shutil.which("python3", path=SYSTEM_PATH)
+    if python is None:
+        pytest.skip("no python3 outside the test venv")
+    pin = pinned_version()
+    site = tmp_path / "site"
+    site.mkdir()
+    if installed:
+        fake_sdk(site, pin if installed == "PIN" else installed, importable=importable)
+    # Reason: -P still honours PYTHONPATH, which puts the fake site on sys.path; -s drops the real
+    # user site so an SDK installed on this machine cannot change the result.
+    r = subprocess.run(
+        [python, "-s", "-P", "-c", sdk_probe(), pin],
+        env={"HOME": str(tmp_path), "PYTHONPATH": str(site)},
+        capture_output=True,
+        text=True,
+    )
+    assert r.returncode == expected, r.stderr

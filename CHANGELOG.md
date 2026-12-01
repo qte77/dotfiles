@@ -15,8 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (0.2.189) into the user site of uv's managed Python 3.13 with `uv pip install --target`, so the
   security-guidance hooks can import it without building their own venv. Skips with a reason
   without uv, a managed 3.13 that is the `python3.13` on `PATH`, or an enabled user site, and when
-  the SDK already imports; never touches the system Python; a failure only warns. Tests with
-  stubbed `uv` and `python3.13` in `tests/test_install_agent_sdk.py`
+  the pinned version already imports; replaces another installed version with the pin, reinstalls a
+  pinned install that no longer imports, and ignores uv config files (`--no-config`); never touches
+  the system Python; a failure only warns. Tests with stubbed `uv` and `python3.13`, and the SDK
+  probe on a real interpreter, in `tests/test_install_agent_sdk.py`
 - `.github/dependabot.yml`: weekly Dependabot version updates for GitHub Actions (one grouped PR)
   with a 7-day cooldown. The `qte77/.github` `lint-md-links.yml` pin is listed in `cooldown.exclude`
   so a new qte77/.github Release does not hold that bump back
