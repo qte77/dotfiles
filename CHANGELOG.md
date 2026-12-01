@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `.claude/hooks/due-check.py` (SessionStart: `startup`, `resume`, `clear`): reminds about
+  recurring tasks from `~/.claude/due-check.json` (name, project dir, interval in days, message),
+  only in the matching project, using date stamps under `~/.claude/dotfiles-state/due-check/`. It
+  replaces per-task copies of the same script. See README "SessionStart due-check"
 - `scripts/install-agent-sdk.sh`, run by `install.sh`: installs a pinned `claude-agent-sdk`
   (0.2.189) into the user site of uv's managed Python 3.13 with `uv pip install --target`, so the
   security-guidance hooks can import it without building their own venv. Skips with a reason
