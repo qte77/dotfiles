@@ -60,7 +60,8 @@ in the script) into the user site of uv's managed Python 3.13 with `uv pip insta
 ### SessionStart due-check
 
 `.claude/hooks/due-check.py` reminds about recurring tasks at session start, only in the project a
-task belongs to. `.claude/settings.json` wires it for `startup`, `resume` and `clear`, not for
+task belongs to. `.claude/settings.json` wires it for `startup`, `resume`, `clear` and `fork` (a
+session forked or branched from another, which may start days later, like a resumed one), not for
 `compact`. It reads the tasks from `~/.claude/due-check.json` and nowhere else, so a cloned repo
 cannot add reminders. Without that file it prints nothing.
 
@@ -74,12 +75,15 @@ cannot add reminders. Without that file it prints nothing.
 - `project_dir`: absolute path, compared with the session's `CLAUDE_PROJECT_DIR` (or the `cwd` on
   stdin) after resolving symlinks.
 - `every_days`: whole number, at least 1.
-- `message`: the reminder text.
+- `message`: the reminder text, at most 500 characters.
 
 A task is due when its stamp date is `every_days` or more days old, or when the stamp is missing,
 not `YYYY-MM-DD`, or in the future. Due tasks print as SessionStart JSON (shown to you and added to
-Claude's context), with the stamp path to write today's date to when done. The stamp's own text is
-never printed. A broken config prints one warning line; the hook always exits 0. In a Codespace,
+Claude's context), with the stamp path to write today's date to when done. The hook writes nothing,
+so the stamp directory does not exist until the first stamp; the reminder says to create it
+(`mkdir -p ~/.claude/dotfiles-state/due-check`). The list is cut to 9,000 characters, with a count
+of the tasks left out, because Claude Code caps each hook output string at 10,000 characters. The
+stamp's own text is never printed. A broken config prints one warning line; the hook always exits 0. In a Codespace,
 `~/.claude` lives under `/workspaces`, so stamps survive a rebuild.
 
 Existing machines keep their own `settings.json` (copied no-clobber), so the wiring above reaches

@@ -72,6 +72,7 @@ def test_due_without_a_stamp_and_says_never(tmp_path):
     (msg,) = due(tmp_path, [check(tmp_path)])
     assert "never" in msg
     assert str(tmp_path / "state" / "weekly-report") in msg
+    assert f"create {tmp_path / 'state'}" in msg
 
 
 def test_unparseable_stamp_counts_as_never_and_is_not_echoed(tmp_path):
@@ -116,6 +117,7 @@ def test_config_rejects_unsafe_names_and_bad_fields(tmp_path):
         check(tmp_path, every_days="7"),
         check(tmp_path, project_dir="relative/dir"),
         check(tmp_path, message=""),
+        check(tmp_path, message="x" * (due_check.MAX_MESSAGE + 1)),
         {"name": "weekly-report"},
     ]
     for entry in bad:
@@ -129,6 +131,11 @@ def test_config_rejects_unsafe_names_and_bad_fields(tmp_path):
 def test_config_accepts_a_valid_entry(tmp_path):
     checks = due_check.parse_config(json.dumps({"checks": [check(tmp_path)]}))
     assert checks[0]["name"] == "weekly-report"
+
+
+def test_config_accepts_a_message_at_the_length_cap(tmp_path):
+    entry = check(tmp_path, message="x" * due_check.MAX_MESSAGE)
+    assert due_check.parse_config(json.dumps({"checks": [entry]}))
 
 
 def run_hook(tmp_path, config=None, project=None, stdin=""):
@@ -176,10 +183,13 @@ def test_hook_is_silent_without_a_config(tmp_path):
 
 
 def test_hook_is_silent_when_nothing_is_due(tmp_path):
+    # Reason: one day ago, not today, so the stamp is never in the future for the hook process when
+    # its time zone differs from the one pytest runs in (run_hook does not pass TZ through).
+    yesterday = datetime.date.today() - datetime.timedelta(days=1)
     stamp(
         tmp_path / "home" / ".claude" / "dotfiles-state" / "due-check",
         "weekly-report",
-        datetime.date.today().isoformat(),
+        yesterday.isoformat(),
     )
     cfg = json.dumps({"checks": [check(tmp_path)]})
     r = run_hook(tmp_path, cfg, project=tmp_path / "proj")
@@ -202,3 +212,20 @@ def test_hook_never_reads_a_config_from_the_project_dir(tmp_path):
     )
     r = run_hook(tmp_path, None, project=proj)
     assert (r.returncode, r.stdout) == (0, "")
+
+
+def test_hook_output_stays_under_the_hook_string_cap(tmp_path):
+    # Reason: Claude Code caps each hook output string at 10,000 characters and replaces a longer
+    # one with a file path and a short preview, so the hook trims the list itself.
+    msg = "x" * due_check.MAX_MESSAGE
+    checks = [check(tmp_path, name=f"task-{i}", message=msg) for i in range(40)]
+    r = run_hook(tmp_path, json.dumps({"checks": checks}), project=tmp_path / "proj")
+    assert r.returncode == 0, r.stderr
+    out = json.loads(r.stdout)
+    text = out["hookSpecificOutput"]["additionalContext"]
+    assert len(text) <= 10_000
+    assert out["systemMessage"] == text
+    assert text.startswith(msg)
+    shown = text.count(msg)
+    assert 0 < shown < 40
+    assert f"{40 - shown} more due checks not shown" in text
