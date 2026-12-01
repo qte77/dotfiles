@@ -14,6 +14,7 @@ Dev environment configs for Codespaces and devcontainers.
 | `.config/gitmessage` | `~/.gitmessage` | symlink |
 | `.config/wakatime.cfg` | `~/.wakatime.cfg` | copy (extension mutates it) |
 | `scripts/disk-cleanup.sh` | `/workspaces/disk-cleanup.sh` | symlink; also appends its `repair` hook to `~/.bashrc`/`~/.zshrc` (idempotent) |
+| `scripts/install-agent-sdk.sh` | user site of the uv-managed `python3.13` | runs it: pinned `claude-agent-sdk` install, see below |
 
 ### Claude Code in Codespaces
 
@@ -28,6 +29,28 @@ This means Claude Code can run before or after dotfiles — credentials, session
 ### Claude Code outside Codespaces
 
 `.claude.json` and `settings.json` are seeded via no-clobber copy, not symlinked — Claude Code rewrites both via temp+rename, which replaces a file symlink with a regular file and silently breaks it on first write (see [qte77/claude-code-plugins#199](https://github.com/qte77/claude-code-plugins/issues/199) failure mode 1). `hooks/` stays a symlink since directories aren't affected by that failure mode.
+
+### Claude Agent SDK for security-guidance
+
+The security-guidance plugin's hooks run on the first `python3.13` on `PATH` and build their own
+SDK venv only when that interpreter cannot import `claude_agent_sdk`. `install.sh` therefore runs
+`scripts/install-agent-sdk.sh`, which installs one pinned `claude-agent-sdk` version (`SDK_VERSION`
+in the script) into the user site of uv's managed Python 3.13 with `uv pip install --target`.
+
+- It skips, with a one-line reason, when uv is missing, when uv has no managed Python 3.13, when
+  the `python3.13` on `PATH` is a different interpreter, when the user site is disabled, or when
+  the SDK already imports. It never installs a Python and never touches the system Python.
+- A failed install prints a warning; the rest of `install.sh` still runs.
+- The SDK and its dependencies take several hundred MiB (the plugin's own SDK venv was about
+  440 MiB on a Codespace); `--no-cache` keeps uv from storing a second copy.
+- A pin bump does not upgrade a machine where the SDK already imports; remove the old install
+  from the user site first.
+- If uv or its managed Python 3.13 only arrives after dotfiles ran, run `install.sh` again. In a
+  polyforge Codespace that is `make setup_dotfiles` after the first attach.
+- Unverified: which setup step creates the `python3.13` link in `~/.local/bin` on a fresh
+  Codespace (none in polyforge does), and that the plugin then skips its own venv. The hook
+  behaviour above was read from plugin version 2.0.21; the first Codespace rebuild with these
+  dotfiles is the live check.
 
 ### Project scaffolding
 
