@@ -82,7 +82,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   working directory, with the reason "use an absolute path for '<target>' (relative targets are
   denied)", so Claude retries with an absolute path. The cwd and `cd` resolution for these targets
   is gone. A relative tool-cache path (`node_modules`, `__pycache__` and the others) still passes,
-  and `~`, `$VAR`, backticks and globs still prompt. The hook still never allows.
+  and `~`, `$VAR`, backticks and globs still prompt. A relative target the parser cannot place
+  (as the last word before a closing `)`, after `env -u X` or `xargs`, an `rm` or `rmdir` after
+  `ln` or `cp -s`, or in an unparseable command) still prompts instead of being denied. The hook still never allows.
+- `.claude/hooks/rm-guard-test.sh` pins those prompting relative forms, the split-name forms next to
+  a stand-in character (`r''m`, `m\v`, each after a `mkdir`; a split name alone is not seen) and the known false denials (a stand-in plus a mere mention
+  of `rm` or `mv`). The redundant "never allow" line is dropped: `check` already fails on any allow.
+  The unreachable stand-in test in `segments()` is removed; `main()` handles stand-ins first.
 - Re-pinned the qte77/.github reusable workflow `lint-actions.yml` from v0.1.2 to the v0.1.3 tag commit: the called workflow is unchanged; the re-pin keeps every caller on one tag
 - `.claude/settings.json` sets `CLAUDE_CODE_AUTO_COMPACT_WINDOW` to `200000` instead of `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` `50`: the percentage applies to the auto-compact window, so with a 200K window set at user level the pair compacted at about 100K ([env vars](https://code.claude.com/docs/en/env-vars)).
 - Claude Code `.claude/settings.json` sets `BASH_MAX_OUTPUT_LENGTH` to `15000`
@@ -154,9 +160,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
-- `.claude/hooks/rm-guard.py`: a quoted or backslash-escaped `;`, `&&`, `|` or newline, or an empty
-  operand (`""`), no longer ends the command for the parser. Before, a command such as
+- `.claude/hooks/rm-guard.py`: a quoted `;`, `&&`, `|` or newline, a backslash-escaped `;`, `&` or
+  `|`, or an empty operand (`""`), no longer ends the command for the parser. Before, a command such as
   `rm -rf /tmp/x ";" /workspaces/q` was checked only up to that operand and passed with no prompt.
-  Such operands are now denied, and every operand after them is checked. A command that already
+  Such operands are now denied: the check stops there and the whole command is denied. A command that already
   contains one of the parser's stand-in characters (U+E000 to U+E003) is denied when it names `rm`,
   `rmdir` or `mv`, and asks otherwise. Cases added to `rm-guard-test.sh`.

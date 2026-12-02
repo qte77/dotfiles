@@ -17,9 +17,12 @@ Owner policy (2026-11-22). Lives in the user-level Claude Code config (`~/.claud
 Relative targets are denied, not prompted: the hook does not guess the working directory. Claude sees the reason
 "use an absolute path for '<target>' (relative targets are denied)" and retries with an absolute path, which the rows
 above then judge. Exceptions: a relative tool-cache path (`rm -rf node_modules`) still passes, and a relative target
-with `~`, `$VAR`, backticks or a glob still prompts. A command with both a denied and a prompted target is denied.
+with `~`, `$VAR`, backticks or a glob still prompts. A relative target the parser cannot place also prompts
+instead of being denied: as the last word before a closing `)` (`(rm foo)`; `( rm foo )` and `(rm foo; ls)` are
+denied), after `env -u X` or `xargs`, an `rm` or `rmdir` after an `ln` or `cp -s` in the same command (an `mv` there is
+denied), or in an unparseable command (`rm foo 'unterminated`). A command with both a denied and a prompted target is denied.
 
-Also always a prompt: `~`, backticks, unresolved `$VAR`, `..`, globs outside a folder strictly below a scratch root (e.g. `rm $S/*.md` in a session scratchpad passes; directly in a root only with a literal stem such as `/tmp/mdcase.*`; `/tmp/*`, `/tmp/claude*`, `~/wt/*`, `.*` and globs in repos ask) in a target, `xargs rm`, and an unparseable command
+Also always a prompt: `~`, backticks, unresolved `$VAR`, `..` in an absolute target (a relative `..` target of `rm`, `rmdir` or `mv` is denied; `mkdir` asks for any `..`), globs outside a folder strictly below a scratch root (e.g. `rm $S/*.md` in a session scratchpad passes; directly in a root only with a literal stem such as `/tmp/mdcase.*`; `/tmp/*`, `/tmp/claude*`, `~/wt/*`, `.*` and globs in repos ask) in a target, `xargs rm`, and an unparseable command
 that visibly starts with one of these commands.
 
 Parser hardening (2026-11-22, from a security review): shell comments are stripped quote-aware (a quoted `#` stays an
@@ -29,11 +32,17 @@ after an `ln` or `cp -s` in the same command asks, and a cache target that is a 
 fails, and later rebinding is hard to track). fd redirects (`2>&1`, `>/dev/null`) are removed before parsing.
 
 Quoted operators (2026-11-30, from the review of dotfiles#42): only an unquoted `;`, `&`, `|` or newline ends a
-command. Inside quotes or after a backslash they stay part of an operand, so `rm -rf /tmp/x ";" /workspaces/q` is
+command. Inside quotes, or for `;`, `&` and `|` after a backslash, they stay part of an operand (a backslash before
+a newline is a line continuation and is joined before parsing), so `rm -rf /tmp/x ";" /workspaces/q` is
 checked as one `rm` with three operands. An empty operand (`""`, `''`) or one made only of those characters is
-denied: no real file has that name, and it was how a crafted command hid the operands after it.
+denied: no real file has that name, and it was how a crafted command hid the operands after it. The check stops at
+that operand, so the operands after it are not examined; the whole command is denied.
 The parser marks quoted operators with the private-use characters U+E000 to U+E003, so a command that already
-contains one is not parsed: it is denied when it names `rm`, `rmdir` or `mv`, and asks otherwise.
+contains one is not parsed: it is denied when it names `rm`, `rmdir` or `mv`, asks when it names only `mkdir`, and
+passes when it names none (`echo <U+E000>`). The name is matched with quotes and backslashes removed, so `r\m` and
+`m''v` count, but only when the command also holds an unsplit `rm`, `rmdir`, `mkdir` or `mv`: the hook runs only
+for commands whose raw text holds one of those words. A mere mention is enough: `git commit -m
+"rm old <U+E000>"` is denied too. These are private-use code points, so real commands should rarely hold them.
 
 ## How it is built
 
@@ -50,7 +59,9 @@ contains one is not parsed: it is denied when it names `rm`, `rmdir` or `mv`, an
    crashes, all Bash is blocked (fail closed) until it is fixed.
 
 Not a security boundary: `find -delete`, `git clean`, `python3 -c`, redirects and `cp` still change files without
-these commands. Repos that track their own `.claude/settings.json` with `rm`/`mkdir` ask rules keep prompting.
+these commands. A command name split by quoting or a backslash (`r\m -rf /workspaces/q`, `m''v a b`) is not seen
+either when no unsplit `rm`, `rmdir`, `mkdir` or `mv` is in the command: the hook stays silent and the normal
+permission rules decide. Repos that track their own `.claude/settings.json` with `rm`/`mkdir` ask rules keep prompting.
 
 ## Changing it
 

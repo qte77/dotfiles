@@ -6,6 +6,7 @@ fail=0
 run() {  # run <command> [cwd]: print the hook's JSON output (empty when it passes)
   jq -cn --arg c "$1" --arg d "${2:-}" '{tool_name:"Bash",tool_input:{command:$c}} + (if $d == "" then {} else {cwd:$d} end)' | python3 -I "$hook"
 }
+# No case wants allow, so an allow on any case fails as a mismatch: the hook must never return allow.
 check() {  # check <pass|ask|deny> <command> [cwd]
   local want=$1 cmd=$2 cwd=${3:-} out got
   out=$(run "$cmd" "$cwd")
@@ -53,7 +54,7 @@ check ask "rm -rf /tmp/x/../*"
 check ask "rm -rf /tmp/claude-1000/*/scratchpad"
 check ask "rm -rf /workspaces/qte77/x/*.md"
 check ask "mv /tmp/a/* /tmp/b/"
-# --- must ask
+# --- must ask or deny
 check deny "rm -rf tests/fixtures/__pycache__ src"
 check deny "rm -rf ../other/__pycache__"
 check ask "rm -rf /etc/__pycache__"
@@ -175,6 +176,12 @@ check ask "rm -rf \$UNSET/x"
 check ask "rm -rf \`pwd\`/x"
 check ask "rm -f *.md"
 check deny "rm -rf \$UNSET foo"
+# relative targets the parser cannot place still ask, not deny (review of dotfiles#42, N2)
+check ask "(rm foo)"
+check ask "env -u X rm foo"
+check ask "xargs rm foo"
+check ask "ln -s a b; rm foo"
+check ask "rm foo 'unterminated"
 check pass "mkdir -p build/out"
 want="rm-guard: use an absolute path for 'notes.md' (relative targets are denied)"
 got=$(run "rm -f notes.md" | jq -r '.hookSpecificOutput.permissionDecisionReason')
@@ -210,12 +217,17 @@ check deny $'mkdir -p /tmp/x \uE000; m\'\'v a b'
 check deny $'r\\m -rf /tmp/x /workspaces/q \uE000 && mkdir /tmp/x'
 check deny $'mkdir -p /tmp/x; rmd\\ir /tmp/x/y \uE001'
 check deny $'rm -rf /tmp/x \'\uE000'
+check deny $'mkdir -p /tmp/x; r\'\'m notes.md \uE000'
+check deny $'mkdir -p /tmp/x; r""m notes.md \uE000'
+check deny $'mkdir -p /tmp/x; m\\v a b \uE000'
+# known false denials (review of dotfiles#43): a stand-in plus a mere mention of rm or mv is denied, mkdir asks
+check deny $'git commit -m "rm old \uE000"'
+check deny $'grep -r \'mv\' . \uE000'
+check ask $'echo \uE000 && mkdir -p /tmp/x'
 check pass $'rm -rf /tmp/x/y # \uE000'
 check pass 'git commit -m "a; b && c | d" && rm -rf /tmp/x/y'
 check pass 'rm -rf "/tmp/x/a;b"'
 check pass "find /tmp/x -name '*.pyc' -exec rm -f {} \;"
 check ask 'echo "a|b"; rm -rf /workspaces/q'
-# --- never allow
-[ -z "$(run "rm -rf /tmp/x/y" | jq -r 'select(.hookSpecificOutput.permissionDecision == "allow")')" ] || { fail=1; echo "FAIL: allow returned"; }
 [ "$fail" -eq 0 ] && echo "rm-guard: all cases OK"
 exit "$fail"
