@@ -139,9 +139,10 @@ def protect_operators(command: str) -> str:
 
 
 def segments(command: str) -> list[list[str]] | None:
-    """Split into command word lists on unquoted shell operators; None when unparseable."""
-    if any(c in RESTORE for c in command):
-        return None  # Reason: a stand-in already in the input could not be told from a protected operator.
+    """Split into command word lists on unquoted shell operators; None when unparseable.
+
+    The caller must reject input that already holds a stand-in (main() does), or it is read as an operator.
+    """
     lexer = shlex.shlex(protect_operators(command), posix=True, punctuation_chars=";&|\n")
     lexer.whitespace = " \t\r"
     lexer.whitespace_split = True

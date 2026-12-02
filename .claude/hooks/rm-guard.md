@@ -17,9 +17,11 @@ Owner policy (2026-11-22). Lives in the user-level Claude Code config (`~/.claud
 Relative targets are denied, not prompted: the hook does not guess the working directory. Claude sees the reason
 "use an absolute path for '<target>' (relative targets are denied)" and retries with an absolute path, which the rows
 above then judge. Exceptions: a relative tool-cache path (`rm -rf node_modules`) still passes, and a relative target
-with `~`, `$VAR`, backticks or a glob still prompts. A command with both a denied and a prompted target is denied.
+with `~`, `$VAR`, backticks or a glob still prompts. A relative target the parser cannot place also prompts
+instead of being denied: inside `( ... )`, after `env -u X` or `xargs`, after an `ln` or `cp -s` in the same command,
+or in an unparseable command (`rm foo 'unterminated`). A command with both a denied and a prompted target is denied.
 
-Also always a prompt: `~`, backticks, unresolved `$VAR`, `..`, globs outside a folder strictly below a scratch root (e.g. `rm $S/*.md` in a session scratchpad passes; directly in a root only with a literal stem such as `/tmp/mdcase.*`; `/tmp/*`, `/tmp/claude*`, `~/wt/*`, `.*` and globs in repos ask) in a target, `xargs rm`, and an unparseable command
+Also always a prompt: `~`, backticks, unresolved `$VAR`, `..` in an absolute target (a relative `..` target is denied), globs outside a folder strictly below a scratch root (e.g. `rm $S/*.md` in a session scratchpad passes; directly in a root only with a literal stem such as `/tmp/mdcase.*`; `/tmp/*`, `/tmp/claude*`, `~/wt/*`, `.*` and globs in repos ask) in a target, `xargs rm`, and an unparseable command
 that visibly starts with one of these commands.
 
 Parser hardening (2026-11-22, from a security review): shell comments are stripped quote-aware (a quoted `#` stays an
@@ -29,11 +31,15 @@ after an `ln` or `cp -s` in the same command asks, and a cache target that is a 
 fails, and later rebinding is hard to track). fd redirects (`2>&1`, `>/dev/null`) are removed before parsing.
 
 Quoted operators (2026-11-30, from the review of dotfiles#42): only an unquoted `;`, `&`, `|` or newline ends a
-command. Inside quotes or after a backslash they stay part of an operand, so `rm -rf /tmp/x ";" /workspaces/q` is
+command. Inside quotes, or for `;`, `&` and `|` after a backslash, they stay part of an operand (a backslash before
+a newline is a line continuation and is joined before parsing), so `rm -rf /tmp/x ";" /workspaces/q` is
 checked as one `rm` with three operands. An empty operand (`""`, `''`) or one made only of those characters is
-denied: no real file has that name, and it was how a crafted command hid the operands after it.
+denied: no real file has that name, and it was how a crafted command hid the operands after it. The check stops at
+that operand, so the operands after it are not examined; the whole command is denied.
 The parser marks quoted operators with the private-use characters U+E000 to U+E003, so a command that already
-contains one is not parsed: it is denied when it names `rm`, `rmdir` or `mv`, and asks otherwise.
+contains one is not parsed: it is denied when it names `rm`, `rmdir` or `mv`, and asks otherwise. The name is
+matched with quotes and backslashes removed, so `r\m` and `m''v` count. A mere mention is enough: `git commit -m
+"rm old <U+E000>"` is denied too. These are private-use code points, so real commands should rarely hold them.
 
 ## How it is built
 
