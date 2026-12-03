@@ -11,6 +11,7 @@ own, and it is not a boundary (find -delete, git clean, python3 -c and redirects
 prompt that the removed blanket ask rules used to give. Policy and design: rm-guard.md next to this file.
 """
 
+import itertools
 import json
 import os
 import re
@@ -28,8 +29,10 @@ CREATE_ROOTS = ROOTS + ("/workspaces",)
 # Regenerable tool caches: rm/rmdir of these is allowed anywhere under CREATE_ROOTS, relative paths included.
 CACHE_NAMES = {"__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache", "node_modules", "htmlcov", ".coverage"}
 COMMANDS = {"rm", "rmdir", "mkdir", "mv"}
-# Reason: Claude Code strips these before matching allow rules, so the guard must look past them too.
-WRAPPERS = {"command", "builtin", "nice", "nohup", "time", "timeout", "stdbuf", "noglob", "sudo", "env", "xargs"}
+# Reason: Claude Code strips most of these before matching allow rules, and bash runs the word after exec or coproc
+# as the command, so the guard must look past them too.
+WRAPPERS = {"command", "builtin", "nice", "nohup", "time", "timeout", "stdbuf", "noglob", "sudo", "env", "xargs",
+            "exec", "coproc"}
 KEYWORDS = {"if", "then", "else", "elif", "do", "while", "until", "!"}
 WRAPPER_ARG = re.compile(r"^[+-]?\d+(\.\d+)?[smhd]?$")
 FD_REDIRECT = re.compile(r"(?<![\w/&|>])(?:\d*>>?&\d+-?|&>>?\s*/dev/null|\d*>>?\s*/dev/null)(?![\w/])")
@@ -43,6 +46,9 @@ CD_WORD = re.compile(r"(?<![\w/.-])cd(?![\w/.-])")
 # Reason: env -C/--chdir and sudo -D/--chdir run the command in another directory, like a cd.
 CHDIR_OPTION = re.compile(r"\b(?:env|sudo)\s(?:[^;&|\n]*\s)?(?:-[A-Za-z]*[CD]|--chdir)")
 OPERATORS = {"&&", "||", ";", "|", "|&", "&", ";;", "\n"}
+LOOPS = {"for", "while", "until", "select"}
+# Reason: a cap on nested command substitutions, so a crafted command cannot exhaust Python's recursion limit.
+MAX_DEPTH = 16
 
 
 class Deny(str):
@@ -180,6 +186,66 @@ def segments(command: str) -> list[list[str]] | None:
     return [words for words in out if words]
 
 
+def closing(text: str, i: int, char: str, escapes: bool) -> int:
+    """Index of the next `char` at or after i (a backslash skips one character when escapes); ValueError if none."""
+    while i < len(text) and text[i] != char:
+        i += 2 if escapes and text[i] == "\\" else 1
+    if i >= len(text):
+        raise ValueError(f"unterminated {char}")
+    return i
+
+
+def substitutions(text: str, literal: bool = False) -> list[str] | None:
+    """The bodies of the outermost $( ), backtick, <( ) and >( ) substitutions in text; None when one is unterminated.
+
+    Reason: bash runs these bodies as commands even inside double quotes or an assignment value, where the segment
+    walk only sees one data word. literal: quotes are plain characters (an unquoted heredoc body).
+    """
+    bodies: list[str] = []
+
+    def walk(i: int, level: int, literal: bool) -> int:
+        """Scan from i; inside a $( ) (level > 0) return the index after its closing parenthesis."""
+        if level > MAX_DEPTH:
+            raise ValueError("nested too deeply")
+        dq, depth, n = False, 0, len(text)
+        while i < n:
+            c = text[i]
+            if c == "\\":
+                i += 2
+                continue
+            if c == "`":
+                j = closing(text, i + 1, "`", escapes=True)
+                if not level:
+                    bodies.append(re.sub(r"\\([\\`$])", r"\1", text[i + 1:j]))
+                i = j + 1
+                continue
+            if text.startswith("$(", i) or (not (dq or literal) and c in "<>" and text.startswith("(", i + 1)):
+                end = walk(i + 2, level + 1, False)
+                if not level:
+                    bodies.append(text[i + 2:end - 1])
+                i = end
+                continue
+            if c == '"' and not literal:
+                dq = not dq
+            elif c == "'" and not (literal or dq):
+                # Reason: inside $'...' a backslash escapes a quote; inside '...' nothing does.
+                i = closing(text, i + 1, "'", escapes=i > 0 and text[i - 1] == "$")
+            elif level and c in "()" and not dq:
+                if c == ")" and not depth:
+                    return i + 1
+                depth += 1 if c == "(" else -1
+            i += 1
+        if level or dq:
+            raise ValueError("unterminated substitution or quote")
+        return n
+
+    try:
+        walk(0, 0, literal)
+    except ValueError:
+        return None
+    return bodies
+
+
 VAR_REF = re.compile(r"\$(?:\{(\w+)\}|(\w+))")
 ASSIGN = re.compile(r"^([A-Za-z_]\w*)=(.*)$", re.S)
 
@@ -189,14 +255,54 @@ def expand(target: str, env: dict[str, str]) -> str:
     return VAR_REF.sub(lambda m: env.get(m.group(1) or m.group(2), m.group(0)), target)
 
 
-def record_assignments(words: list[str], env: dict[str, str]) -> bool:
-    """For a segment made only of NAME=value words, remember literal values; return True if it was such a segment."""
-    if not words or not all(ASSIGN.match(w) for w in words):
+def plain_assignment(words: list[str]) -> bool:
+    """True for a segment made only of NAME=value words."""
+    return bool(words) and all(ASSIGN.match(w) for w in words)
+
+
+def unknown_names(parsed: list[list[str]], command: str) -> set[str] | None:
+    """Names set by a plain assignment that something else in the command may also change; None when no name can be
+    trusted at all.
+
+    Reason (dotfiles#51): export, declare, read, for, unset, printf -v, NAME+=, NAME[i]=, ${NAME:=} or a second
+    assignment inside a loop changes a value the segment walk would otherwise take from the plain assignment; eval,
+    source, a nameref or an IFS write can change any name or how its value splits. Any word that names the variable
+    counts, wherever it stands, so this errs towards asking.
+    """
+    counts: dict[str, int] = {}
+    tokens: list[str] = []
+    loop = False
+    for words in parsed:
+        if plain_assignment(words):
+            for word in words:
+                name = ASSIGN.match(word).group(1)
+                counts[name] = counts.get(name, 0) + 1
+            continue
+        cmd, operands, _, _ = command_word(words)
+        if cmd in ("eval", "source", ".") or (cmd in ("declare", "typeset", "local") and any(
+                re.match(r"^-[a-zA-Z]*n", w) for w in operands)):
+            return None
+        loop = loop or words[0].lstrip("({") in LOOPS
+        tokens += [t.lstrip("({") for w in words for t in w.split()]
+    if "IFS" in counts or any(t == "IFS" or t.startswith(("IFS=", "IFS+=", "IFS[")) for t in tokens):
+        return None
+    return {name for name, count in counts.items()
+            if (loop and count > 1) or re.search(r"\$\{" + name + r":?=", command)
+            or any(t == name or t.startswith((name + "=", name + "+=", name + "[")) for t in tokens)}
+
+
+def record_assignments(words: list[str], env: dict[str, str], unknown: set[str] | None) -> bool:
+    """For a segment made only of NAME=value words, remember literal values; return True if it was such a segment.
+
+    A name in unknown (or every name, when unknown is None) is forgotten instead, and so is a value with whitespace,
+    which an unquoted $NAME splits into several targets.
+    """
+    if not plain_assignment(words):
         return False
     for word in words:
         name, value = ASSIGN.match(word).groups()
         value = expand(value, env)
-        if UNSAFE.search(value):
+        if unknown is None or name in unknown or UNSAFE.search(value) or re.search(r"\s", value):
             env.pop(name, None)
         else:
             env[name] = value
@@ -390,10 +496,28 @@ def cd_untracked(text: str) -> bool:
         or {parts[i - 1], parts[i + 1]} & {"|", "|&", "&"}) for i in range(1, len(parts) - 1, 2))
 
 
+def defines_function(words: list[str]) -> bool:
+    """True for a segment that starts a function definition: `f() {`, `f(){`, `f () {`, `f ( ) {` or `function f`."""
+    lead = [w.lstrip("({") for w in words]
+    while lead and (lead[0] in KEYWORDS or not lead[0]):
+        lead.pop(0)
+    return bool((lead and lead[0] == "function") or any(re.match(r"^[^\s=]*\(\)", w) for w in words)
+                or any(a == "(" and b == ")" for a, b in itertools.pairwise(words)))
+
+
+def names_command(words: list[str], names: set[str]) -> bool:
+    """True when any word, split at ( ) { }, is one of names (`x)rm` in a case arm, `f()(rm` in a function body)."""
+    return any(os.path.basename(part) in names for w in words for part in re.split(r"[(){}]", w))
+
+
 def segment_reasons(parsed: list[list[str]], command: str, cwd: str | None) -> list[str]:
     """Walk the segments in order, tracking literal assignments, cd and symlink creation; collect ask reasons."""
     env: dict[str, str] = {}
+    unknown = unknown_names(parsed, command)
     reasons = []
+    # Reason (dotfiles#51): a function body runs later, with values and a directory not tracked here, and a case arm
+    # runs by pattern with its command after the pattern word; from either on, every guarded command asks.
+    deferred = None
     # Reason: the detectors also run on the unquoted text, so a split name (`c\\d`, `p''opd`) is still seen.
     texts = (command, unquote(command))
     # Reason: a subshell, pushd, popd, a sourced script or a wrapper option that changes directory moves the
@@ -413,8 +537,19 @@ def segment_reasons(parsed: list[list[str]], command: str, cwd: str | None) -> l
         cwd = None
     for words in parsed:
         # Reason: "D=/tmp/x; mkdir -p $D" is a common agent idiom; literal assignments are resolved, not guessed.
-        if record_assignments(words, env):
+        if record_assignments(words, env, unknown):
             continue
+        if deferred is None and defines_function(words):
+            deferred = "a function is defined in this command; its body runs later with values not tracked here"
+            untracked, cwd = True, None
+        elif deferred is None and command_word(words)[0] == "case":
+            deferred = "a case statement runs its arms by pattern, which is not tracked here"
+        # Reason: mkdir only creates, so a plain mkdir after the definition is still checked as usual; one hidden
+        # behind a header or pattern word (`f() { mkdir`, `x) mkdir`) is not parsed, so it asks.
+        if deferred and (names_command(words, COMMANDS - {"mkdir"})
+                         or (names_command(words, {"mkdir"}) and command_word(words)[0] != "mkdir")):
+            # Reason: the usual check still runs, so a relative target keeps its deny.
+            reasons.append(deferred)
         if words[0].lstrip("({") == "cd":
             cwd = None if untracked else track_cd([w.lstrip("({") for w in words], cwd)
             continue
@@ -430,13 +565,18 @@ def segment_reasons(parsed: list[list[str]], command: str, cwd: str | None) -> l
     return reasons
 
 
-def main() -> None:
-    data = json.load(sys.stdin)
-    command = (data.get("tool_input") or {}).get("command", "")
+def analyze(command: str, cwd: str | None, depth: int = 0) -> list[str]:
+    """Collect ask and deny reasons for one command text; each command substitution in it is checked as a command of
+    its own, with the working directory unknown."""
     # Reason: quoting or a backslash can split the name (`r\m`, `m''v`) and bash still runs it, so the gate also
     # tests the command with quotes and backslashes removed.
     if not GUARDED.search(command + "\n" + unquote(command)):
-        return
+        return []
+    if depth > MAX_DEPTH:
+        return ["command substitutions are nested too deeply to check"]
+    # Reason: an unquoted heredoc delimiter (<<EOF) leaves $( ) and backticks in the body active; the body is data
+    # otherwise, so only its substitutions are checked.
+    active_bodies = [m.group(4) for m in HEREDOC.finditer(command) if not m.group(2)]
     command = strip_heredocs(command)
     # Reason: bash joins backslash-newline continuations before splitting words; do the same.
     command = strip_comments(command.replace("\\\n", ""))
@@ -447,14 +587,30 @@ def main() -> None:
         # Reason: a stand-in already in the input cannot be told from a protected operator, so the command is not
         # split at all: a guarded name anywhere in it denies (rm, rmdir, mv) or asks (mkdir).
         reason = "command contains a reserved character (U+E000 to U+E003); remove it"
-        reasons = [Deny(reason) if re.search(r"\b(rm|rmdir|mv)\b", unquote(command)) else reason]
-    elif (parsed := segments(command)) is None:
+        return [Deny(reason) if re.search(r"\b(rm|rmdir|mv)\b", unquote(command)) else reason]
+    if (parsed := segments(command)) is None:
         # Reason: a guarded name can hide behind any prefix (`timeout 30`, `if true; then`, `{`) in text shlex
         # cannot split, so an unparseable command that names one always asks.
         reasons = ["command could not be parsed"]
     else:
-        reasons = segment_reasons(parsed, command, usable_dir(data.get("cwd")))
-    reason = first(reasons)
+        reasons = segment_reasons(parsed, command, cwd)
+    for text, literal in [(command, False), *((body, True) for body in active_bodies)]:
+        bodies = substitutions(text, literal)
+        if bodies is None:
+            reasons.append("a command substitution could not be parsed")
+            continue
+        # Reason: the scanner closes $( ) at a case pattern's ')', so the rest of that case is not seen as a body.
+        if any(re.search(r"\bcase\b", body) for body in bodies):
+            reasons.append("a case statement inside a command substitution could not be parsed with certainty")
+        for body in bodies:
+            reasons += analyze(body, None, depth + 1)
+    return reasons
+
+
+def main() -> None:
+    data = json.load(sys.stdin)
+    command = (data.get("tool_input") or {}).get("command", "")
+    reason = first(analyze(command, usable_dir(data.get("cwd"))))
     if reason:
         print(json.dumps({"hookSpecificOutput": {
             "hookEventName": "PreToolUse",

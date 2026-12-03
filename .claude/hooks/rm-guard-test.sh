@@ -341,6 +341,70 @@ check pass 'git commit -m "a; b && c | d" && rm -rf /tmp/x/y'
 check pass 'rm -rf "/tmp/x/a;b"'
 check pass "find /tmp/x -name '*.pyc' -exec rm -f {} \;"
 check ask 'echo "a|b"; rm -rf /workspaces/q'
+# --- dotfiles#51: forms where bash runs a different target or command than a literal reading shows
+# a variable whose value holds whitespace splits into several targets
+check ask "D=\"/tmp/x /workspaces/q\"; rm -rf \$D" /tmp
+check ask "D='/tmp/x /workspaces/q'; rm -rf \$D" /tmp
+# any other write to a tracked name (anywhere in the command) leaves its value unknown
+check ask "D=/tmp/x; export D=/workspaces/q; rm -rf \$D/a" /tmp
+check ask "D=/tmp/x; declare D=/workspaces/q; rm -rf \$D/a" /tmp
+check ask "D=/tmp/x; read D <<< /workspaces/q; rm -rf \$D/a" /tmp
+check ask "D=/tmp/x; for D in /workspaces/q; do rm -rf \$D/a; done" /tmp
+check ask "D=/tmp/x; unset D; rm -rf \$D/a" /tmp
+check ask "D=/tmp/x; D+=/../../workspaces/q; rm -rf \$D" /tmp
+check ask "D=/tmp/x; printf -v D /workspaces/q; rm -rf \$D/a" /tmp
+check ask "D=/tmp/x; eval 'D=/workspaces/q'; rm -rf \$D/a" /tmp
+check ask "D=/tmp/x/a; for i in 1 2; do rm -rf \$D; D=/workspaces/q; done" /tmp
+check ask "D=/tmp/x:/workspaces/q; IFS=:; rm -rf \$D" /tmp
+check ask "D=/tmp/x; declare -n R=D; R=/workspaces/q; rm -rf \$D/a" /tmp
+check ask "D=/tmp/x; . ./env.sh; rm -rf \$D/a" /tmp
+# exec and coproc run the command after them
+check ask "exec rm -rf /workspaces/q" /tmp
+check ask "exec -a x rm -rf /workspaces/q" /tmp
+check ask "coproc rm -rf /workspaces/q" /tmp
+# a function body runs later, with values and a directory not tracked here: every rm, rmdir or mv in or after it asks
+check ask "f() { rm -rf /workspaces/q; }; f" /tmp
+check ask "f(){ rm -rf /workspaces/q; }; f" /tmp
+check ask "f () { rm -rf /workspaces/q; }; f" /tmp
+check ask "function f { rm -rf /workspaces/q; }; f" /tmp
+check ask "D=/tmp/x; f() { true; rm -rf \$D; }; D=/workspaces/q; f" /tmp
+check ask "f() { rm -rf /tmp/x/y; }; f" /tmp
+# a command substitution is checked as a command of its own, quoted or not
+check ask "echo \$(rm -rf /workspaces/q)" /tmp
+check ask "echo \"\$(rm -rf /workspaces/q)\"" /tmp
+check ask "x=\"\$(rm -rf /workspaces/q)\"" /tmp
+check ask "x=\$(rm -rf /workspaces/q)" /tmp
+check ask "echo \`rm -rf /workspaces/q\`" /tmp
+check ask "cat <(rm -rf /workspaces/q)" /tmp
+check ask "echo \$(echo \$(rm -rf /workspaces/q))" /tmp
+check ask "echo \"\$(rm -rf /workspaces/q 'unterminated)\"" /tmp
+check deny "echo \$(rm notes.md)" /tmp
+# a case arm: the command word follows the pattern; every rm, rmdir or mv in or after a case asks
+check ask "case x in x) rm -rf /workspaces/q ;; esac" /tmp
+check ask "case x in y) true ;; x) rm -rf /workspaces/q ;; esac" /tmp
+check ask "case x in a|x) rm -rf /workspaces/q ;; esac" /tmp
+check ask "case x in (x) rm -rf /workspaces/q ;; esac" /tmp
+check ask "case x in x)rm -rf /workspaces/q;; esac" /tmp
+check ask "f()(rm -rf /workspaces/q); f" /tmp
+check ask "f() { mkdir -p /etc/x; }; f" /tmp
+check ask "D=; : \${D:=/workspaces/q}; rm -rf \$D/tmp/x/y" /tmp
+check ask "echo \"\$(case x in x) rm -rf /workspaces/q;; esac)\"" /tmp
+check ask "x=\$'\\'' \"\$(rm -rf /workspaces/q)\"" /tmp
+check ask "$(printf 'cat <<EOF\n$(rm -rf /workspaces/q)\nEOF')" /tmp
+check ask "echo $(printf '$(%.0s' $(seq 40))rm -rf /tmp/x/y$(printf ')%.0s' $(seq 40))" /tmp
+check deny "f() { true; rm notes.md; }; f" /tmp
+# intended non-prompts next to these rules
+check pass "f() { true; }; mkdir -p /tmp/x/y" /tmp
+check pass "$(printf "cat <<'EOF'\n\$(rm -rf /workspaces/q)\nEOF")" /tmp
+check pass "git commit -m \"\$(printf 'fix rm-guard\n')\"; rm -rf /tmp/x/y" /tmp
+check pass "rm -rf /tmp/x/y; echo \"\$(date)\"" /tmp
+check pass "rm -rf /tmp/x/y; echo \`date\`" /tmp
+check pass "echo \$(rm -rf /tmp/x/y)" /tmp
+check pass "echo '\$(rm -rf /workspaces/q)'; rm -rf /tmp/x/y" /tmp
+check pass "D=/tmp/x; export PATH=/usr/bin; rm -rf \$D/a" /tmp
+check pass "D=/tmp/x; rm -rf \$D/a; echo \$D" /tmp
+check pass "D=/tmp/x; rm -rf \"\$D\"/a; D=/tmp/y; rm -rf \$D/b" /tmp
+check pass "exec rm -rf /tmp/x/y" /tmp
 # --- a cwd field the hook cannot use (NUL, lone surrogate) leaves the directory unknown: ask (review of dotfiles#50)
 check_raw ask '{"tool_name":"Bash","tool_input":{"command":"rm -rf node_modules"},"cwd":"/tmp/\u0000"}'
 check_raw ask '{"tool_name":"Bash","tool_input":{"command":"rm -rf node_modules"},"cwd":"/tmp/\ud800"}'

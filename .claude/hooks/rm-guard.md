@@ -77,8 +77,29 @@ these commands. A command name split by quoting, a backslash or a line continuat
 (`timeout`, `env`, `xargs`, `sudo`) or a path (`/bin/r\m`). A name built by expansion (`$'\x72m'`, `${X}m`,
 `r$@m`, backticks, a glob such as `/bin/r?`) is not seen: the hook stays silent and the normal permission rules
 decide. Directory tracking for relative cache targets misses a command word taken from a variable (`$X /etc`) and a
-function or alias defined in an earlier command. Variable-built target lists, `exec rm`, and `rm` inside a
-function body, `$( )` or a `case` arm are not checked yet (dotfiles#51). Repos that track their own `.claude/settings.json` with `rm`/`mkdir` ask rules keep prompting.
+function or alias defined in an earlier command. Repos that track their own `.claude/settings.json` with
+`rm`/`mkdir` ask rules keep prompting.
+
+Hidden commands and changed variables (2026-12-03, dotfiles#51):
+
+- **Command substitutions.** `$( )`, backticks, `<( )` and `>( )` are each checked as a command of
+  their own, with the working directory unknown, inside double quotes and assignment values too; so are
+  those in an unquoted heredoc body (`<<EOF`). Nesting deeper than 16 levels, an unterminated
+  substitution, or a `case` inside one asks.
+- **Function bodies and `case` arms.** From a function definition (`f() {`, `f(){`, `f () {`,
+  `function f`) or a `case` on, every `rm`, `rmdir` or `mv` asks: a body runs later with values and a
+  directory not tracked here, and an arm's command follows its pattern word. A `mkdir` asks only where a
+  header or pattern hides it (`f() { mkdir`, `x) mkdir`).
+- **`exec` and `coproc`** are wrappers.
+- **Variables.** A `NAME=value` segment is trusted only if nothing else in the command may change the
+  name:
+  - Any other word naming it, wherever it stands, untrusts it (`export`, `declare`, `read`, `for`,
+    `unset`, `printf -v`, `+=`, `NAME[i]=`, `${NAME:=}`). So does a second assignment inside a loop.
+  - A value with whitespace is not used, since an unquoted `$NAME` splits it.
+  - `eval`, `source`, `.`, a nameref (`declare -n`) or any `IFS` write turns off variable tracking for
+    the whole command.
+  - This errs towards asking, e.g. `d=...; for w in a b c d` asks for a later `$d`.
+  - Arithmetic writes such as `((D++))` are not tracked as writes.
 
 ## Changing it
 

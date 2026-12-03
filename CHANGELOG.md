@@ -167,6 +167,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- `.claude/hooks/rm-guard.py` (#51): seven forms ran an `rm` the hook never saw, so it passed with no
+  prompt. Each now asks, with a case in `rm-guard-test.sh`:
+  - `$( )`, backticks, `<( )` and `>( )`, quoted or not and in an assignment value. Each body is checked
+    as a command of its own, with the working directory unknown; an unquoted heredoc body (`<<EOF`) is
+    checked for them too.
+  - a function body. From the definition on, every `rm`, `rmdir` or `mv` asks, and so does a `mkdir`
+    hidden behind the header.
+  - a `case` arm. From the `case` on, every `rm`, `rmdir` or `mv` asks.
+  - `exec` and `coproc`, which now count as wrappers.
+  - a variable whose value holds whitespace.
+  - a variable that something else in the command may change: `export`, `declare`, `read`, `for`,
+    `unset`, `printf -v`, `+=`, `NAME[i]=`, `${NAME:=}`, or a second assignment inside a loop. Any
+    other word that names it counts too, so this errs towards asking.
+  - `eval`, `source`, `.`, a nameref (`declare -n`) or an `IFS` write, which turn off variable tracking
+    for the whole command.
+
+  Across 25,415 distinct past commands, 9 now ask that passed before: 8 define a function and run `rm`,
+  and 1 names its variable in a later `for` list. None got a weaker verdict.
+
 - `.claude/hooks/rm-guard.py`: a quoted `;`, `&&`, `|` or newline, a backslash-escaped `;`, `&` or
   `|`, or an empty operand (`""`), no longer ends the command for the parser. Before, a command such as
   `rm -rf /tmp/x ";" /workspaces/q` was checked only up to that operand and passed with no prompt.
