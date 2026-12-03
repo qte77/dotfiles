@@ -1,8 +1,14 @@
 #!/usr/bin/env bash
 # Regression matrix for rm-guard.py. Usage: bash ~/.claude/hooks/rm-guard-test.sh  (exit 1 on any mismatch)
 set -uo pipefail
-hook="$(dirname "$0")/rm-guard.py"
+# Reason: absolute, so the cases that change directory (pushd/cd below) still run this copy of the hook.
+hook="$(cd "$(dirname "$0")" && pwd)/rm-guard.py"
 fail=0
+# Reason: a private fixture per run, so two runs at once cannot remove each other's directories; it sits under /tmp
+# (a scratch root) whatever TMPDIR says, because the pass cases need it there.
+tmp=$(mktemp -d /tmp/rmg-test.XXXXXX) || exit 1
+trap 'rm -rf "$tmp"' EXIT
+fx="$tmp/fx" err="$tmp/stderr"
 run() {  # run <command> [cwd]: print the hook's JSON output (empty when it passes)
   jq -cn --arg c "$1" --arg d "${2:-}" '{tool_name:"Bash",tool_input:{command:$c}} + (if $d == "" then {} else {cwd:$d} end)' | python3 -I "$hook"
 }
@@ -13,17 +19,20 @@ verdict() {  # verdict <want> <label> <hook output> <hook exit status>: record a
   got=$(printf '%s' "$3" | jq -r '.hookSpecificOutput.permissionDecision // empty' 2>/dev/null)
   [ -n "$3" ] && [ -z "$got" ] && got=malformed
   [ -z "$got" ] && got=pass
-  [ "$4" -ne 0 ] && got="crash(exit $4)"
-  if [ "$got" != "$1" ]; then fail=1; printf 'FAIL want=%s got=%s: %s\n' "$1" "$got" "$(printf '%s' "$2" | tr '\n' '~')"; fi
+  [ "$4" = 0 ] || got="crash(exit $4)"
+  if [ "$got" != "$1" ]; then
+    fail=1; printf 'FAIL want=%s got=%s: %s\n' "$1" "$got" "$(printf '%s' "$2" | tr '\n' '~')"
+    [ "$4" = 0 ] || tail -n 5 "$err" | sed 's/^/  stderr: /'
+  fi
 }
 check() {  # check <pass|ask|deny> <command> [cwd]
   local out rc
-  out=$(run "$2" "${3:-}" 2>/dev/null); rc=$?
+  out=$(run "$2" "${3:-}" 2>"$err"); rc=$?
   verdict "$1" "$2" "$out" "$rc"
 }
 check_raw() {  # check_raw <pass|ask|deny> <hook input JSON>: for input a bash string cannot hold (NUL)
   local out rc
-  out=$(printf '%s' "$2" | python3 -I "$hook" 2>/dev/null); rc=$?
+  out=$(printf '%s' "$2" | python3 -I "$hook" 2>"$err"); rc=$?
   verdict "$1" "$2" "$out" "$rc"
 }
 nl=$'\n'
@@ -114,78 +123,78 @@ check ask "mv /tmp/a /workspaces/qte77/x"
 check ask "mv -t /workspaces /tmp/a"
 check ask "rm -rf /workspaces/q 'unterminated"
 # --- relative rm/rmdir/mv targets are denied whatever the cwd or a preceding cd (dirs exist to prove it)
-mkdir -p /tmp/rmg-test/work
-check deny "rm -f work/PWNED" /tmp/rmg-test
-check deny "cd work; rm -f x; cd ..; rm -f work/y" /tmp/rmg-test
+mkdir -p "$fx/work"
+check deny "rm -f work/PWNED" "$fx"
+check deny "cd work; rm -f x; cd ..; rm -f work/y" "$fx"
 check deny "rm -f work/PWNED" /workspaces/qte77
 check deny "rm -f work/PWNED"
-check deny "cd /workspaces/qte77 && rm -f x" /tmp/rmg-test
-check deny "cd /tmp/rmg-test/missing; rm -f x" /workspaces/qte77
-check deny "(cd /tmp/rmg-test); rm -f x" /workspaces/qte77
-check deny "( true; cd /tmp/rmg-test ); rm -f x" /workspaces/qte77
-check deny "cd \$D && rm x" /tmp/rmg-test
-check deny "cd -; rm x" /tmp/rmg-test
-check deny "pushd /tmp/rmg-test; rm x" /workspaces/qte77
-check deny "rm -f ../x" /tmp/rmg-test/work
-check deny "cd; rm -f x" /tmp/rmg-test
-check deny "D=/tmp/rmg-test; cd \$D; rm -f work/a" /workspaces/qte77
+check deny "cd /workspaces/qte77 && rm -f x" "$fx"
+check deny "cd $fx/missing; rm -f x" /workspaces/qte77
+check deny "(cd $fx); rm -f x" /workspaces/qte77
+check deny "( true; cd $fx ); rm -f x" /workspaces/qte77
+check deny "cd \$D && rm x" "$fx"
+check deny "cd -; rm x" "$fx"
+check deny "pushd $fx; rm x" /workspaces/qte77
+check deny "rm -f ../x" "$fx/work"
+check deny "cd; rm -f x" "$fx"
+check deny "D=$fx; cd \$D; rm -f work/a" /workspaces/qte77
 # --- a relative cache target is judged in the directory it lands in, and asks when that is not known
-check pass "rm -rf node_modules" /tmp/rmg-test
-check pass "cd /tmp/rmg-test && rm -rf node_modules" /workspaces/qte77
+check pass "rm -rf node_modules" "$fx"
+check pass "cd $fx && rm -rf node_modules" /workspaces/qte77
 check ask "rm -rf node_modules" /home/vscode
 check ask "cd /etc; rm -rf node_modules" /workspaces/qte77
 check ask "cd \$D; rm -rf node_modules" /workspaces/qte77
 check ask "pushd /etc; rm -rf node_modules" /workspaces/qte77
 check ask "popd; rm -rf __pycache__" /workspaces/qte77
 check ask "(rm -rf node_modules)" /workspaces/qte77
-check ask "( cd /tmp/rmg-test; rm -rf node_modules )" /workspaces/qte77
-check ask "cd /tmp/rmg-test | true; rm -rf node_modules" /etc
-check ask "true | cd /tmp/rmg-test; rm -rf node_modules" /etc
-check ask "cd /tmp/rmg-test & rm -rf node_modules" /etc
-check pass "cd /tmp/rmg-test && rm -rf node_modules || true" /etc
-check ask "false && cd /tmp/rmg-test; rm -rf node_modules" /etc
-check ask "builtin cd /tmp/rmg-test; rm -rf node_modules" /etc
+check ask "( cd $fx; rm -rf node_modules )" /workspaces/qte77
+check ask "cd $fx | true; rm -rf node_modules" /etc
+check ask "true | cd $fx; rm -rf node_modules" /etc
+check ask "cd $fx & rm -rf node_modules" /etc
+check pass "cd $fx && rm -rf node_modules || true" /etc
+check ask "false && cd $fx; rm -rf node_modules" /etc
+check ask "builtin cd $fx; rm -rf node_modules" /etc
 check ask "if true; then cd /etc; fi; rm -rf node_modules" /workspaces/qte77
 check ask "{ cd /etc; rm -rf node_modules; }" /workspaces/qte77
 # a cd on its own line may sit after an operator or inside a keyword, function or heredoc: unknown (F2)
-check ask "false &&${nl}cd /tmp/rmg-test${nl}rm -rf node_modules" /home/vscode
-check ask "true |${nl}cd /tmp/rmg-test${nl}rm -rf node_modules" /home/vscode
-check ask "if false${nl}then${nl}cd /tmp/rmg-test${nl}fi${nl}rm -rf node_modules" /home/vscode
-check ask "f() {${nl}cd /tmp/rmg-test${nl}}${nl}rm -rf node_modules" /home/vscode
-check ask "bash <<EOF${nl}cd /tmp/rmg-test${nl}EOF${nl}rm -rf node_modules" /home/vscode
-check ask "cd /tmp/rmg-test || rm -rf node_modules" /home/vscode
-check pass "rm -rf node_modules${nl}echo done" /tmp/rmg-test
+check ask "false &&${nl}cd $fx${nl}rm -rf node_modules" /home/vscode
+check ask "true |${nl}cd $fx${nl}rm -rf node_modules" /home/vscode
+check ask "if false${nl}then${nl}cd $fx${nl}fi${nl}rm -rf node_modules" /home/vscode
+check ask "f() {${nl}cd $fx${nl}}${nl}rm -rf node_modules" /home/vscode
+check ask "bash <<EOF${nl}cd $fx${nl}EOF${nl}rm -rf node_modules" /home/vscode
+check ask "cd $fx || rm -rf node_modules" /home/vscode
+check pass "rm -rf node_modules${nl}echo done" "$fx"
 # a split cd, pushd or popd, and a wrapper that changes directory, leave it unknown too (F3)
-check ask "builtin c\\d /etc; rm -rf node_modules" /tmp/rmg-test
-check ask "eval c\\d /etc; rm -rf node_modules" /tmp/rmg-test
-check ask "false && c\\d /tmp/rmg-test; rm -rf node_modules" /home/vscode
-check ask "true | c''d /tmp/rmg-test; rm -rf node_modules" /home/vscode
-check ask "p\\ushd /etc; rm -rf node_modules" /tmp/rmg-test
-check ask "p''opd; rm -rf node_modules" /tmp/rmg-test
-check ask "env --chdir=/etc rm -rf node_modules" /tmp/rmg-test
-check ask "env -C/etc rm -rf node_modules" /tmp/rmg-test
-check ask "sudo --chdir=/etc rm -rf node_modules" /tmp/rmg-test
-check pass "c\\d /tmp/rmg-test && rm -rf node_modules" /home/vscode
+check ask "builtin c\\d /etc; rm -rf node_modules" "$fx"
+check ask "eval c\\d /etc; rm -rf node_modules" "$fx"
+check ask "false && c\\d $fx; rm -rf node_modules" /home/vscode
+check ask "true | c''d $fx; rm -rf node_modules" /home/vscode
+check ask "p\\ushd /etc; rm -rf node_modules" "$fx"
+check ask "p''opd; rm -rf node_modules" "$fx"
+check ask "env --chdir=/etc rm -rf node_modules" "$fx"
+check ask "env -C/etc rm -rf node_modules" "$fx"
+check ask "sudo --chdir=/etc rm -rf node_modules" "$fx"
+check pass "c\\d $fx && rm -rf node_modules" /home/vscode
 # where bash lands can differ from a literal reading: CDPATH, a variable, a sourced script (F4)
-check ask "CDPATH=/etc; cd work; rm -rf node_modules" /tmp/rmg-test
-check pass "cd ./work && rm -rf node_modules" /tmp/rmg-test
-check ask "D=/tmp/rmg-test; export D=/etc; cd \$D; rm -rf node_modules" /home/vscode
-check ask "D=/tmp/rmg-test; unset D; cd \$D; rm -rf node_modules" /home/vscode
-check ask "source ./x.sh; rm -rf node_modules" /tmp/rmg-test
-check ask ". ./x.sh; rm -rf node_modules" /tmp/rmg-test
+check ask "CDPATH=/etc; cd work; rm -rf node_modules" "$fx"
+check pass "cd ./work && rm -rf node_modules" "$fx"
+check ask "D=$fx; export D=/etc; cd \$D; rm -rf node_modules" /home/vscode
+check ask "D=$fx; unset D; cd \$D; rm -rf node_modules" /home/vscode
+check ask "source ./x.sh; rm -rf node_modules" "$fx"
+check ask ". ./x.sh; rm -rf node_modules" "$fx"
 # a cd name split with a $ before a quote is a cd to bash; a $cd word may be a variable: unknown either way
-check ask "c\$'d' /etc; rm -rf node_modules" /tmp/rmg-test
-check ask "c\$\"d\" /etc; rm -rf node_modules" /tmp/rmg-test
-check ask "c\$'d' /etc && rm -rf node_modules" /tmp/rmg-test
-check ask "\$'c'd /etc; rm -rf node_modules" /tmp/rmg-test
-check ask "c\$''d /etc; rm -rf node_modules" /tmp/rmg-test
-check ask "c\$\"\"d /etc && rm -rf node_modules" /tmp/rmg-test
-check ask "\$cd /tmp/rmg-test; rm -rf node_modules" /etc
+check ask "c\$'d' /etc; rm -rf node_modules" "$fx"
+check ask "c\$\"d\" /etc; rm -rf node_modules" "$fx"
+check ask "c\$'d' /etc && rm -rf node_modules" "$fx"
+check ask "\$'c'd /etc; rm -rf node_modules" "$fx"
+check ask "c\$''d /etc; rm -rf node_modules" "$fx"
+check ask "c\$\"\"d /etc && rm -rf node_modules" "$fx"
+check ask "\$cd $fx; rm -rf node_modules" /etc
 check ask "rm -rf node_modules"
-ln -sfn /etc /tmp/rmg-test/link
-check ask "rm -rf link/node_modules" /tmp/rmg-test
-rm -f /tmp/rmg-test/link
-rmdir /tmp/rmg-test/work /tmp/rmg-test
+ln -sfn /etc "$fx/link"
+check ask "rm -rf link/node_modules" "$fx"
+rm -f "$fx/link"
+rmdir "$fx/work" "$fx"
 # --- a relative glob never passes, whatever the hook process cwd
 pushd /tmp >/dev/null || exit 1
 check ask "rm -rf ab*"
@@ -237,9 +246,9 @@ check ask 'env -C /tmp rm -rf /workspaces/q'
 check ask 'ln -s /workspaces/q /tmp/l; rm -rf /tmp/l/'
 check ask 'ln -s /workspaces/q /tmp/x/l && rm -rf /tmp/x/l/*'
 check ask 'cp -s /workspaces/q /tmp/l; rm -rf /tmp/l'
-mkdir -p /tmp/rmg-sym && ln -sfn /workspaces /tmp/rmg-sym/node_modules
-check ask 'rm -rf node_modules/' /tmp/rmg-sym
-rm -f /tmp/rmg-sym/node_modules && rmdir /tmp/rmg-sym
+mkdir -p "$tmp/sym" && ln -sfn /workspaces "$tmp/sym/node_modules"
+check ask 'rm -rf node_modules/' "$tmp/sym"
+rm -f "$tmp/sym/node_modules" && rmdir "$tmp/sym"
 check pass 'timeout 30 rm -rf /tmp/x/y'
 # --- mktemp results are never trusted (empty on failure, rebinding): they ask
 check ask 't(){ d=$(mktemp -d /home/vscode/wt/mdcase.XXXX); (cd $d; true); rm -rf $d; }; t'
