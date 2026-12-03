@@ -404,7 +404,10 @@ def segment_reasons(parsed: list[list[str]], command: str, cwd: str | None) -> l
                      # Reason: a cd on its own line can follow an operator, keyword, function or heredoc on an
                      # earlier line, which the per-line check below cannot see.
                      or "\n" in command.strip() and any(CD_WORD.search(t) for t in texts)
-                     or any(cd_untracked(t) for t in texts))
+                     or any(cd_untracked(t) for t in texts)
+                     # Reason: shlex keeps the $ of a $-quote (`c$'d'` gives `c$d`), so a cd split that way is
+                     # missed above; a `$cd` word may be a variable instead, so the directory is unknown either way.
+                     or any(w != "cd" and w.replace("$", "") == "cd" for w in (ws[0].lstrip("({") for ws in parsed)))
     symlinked = False
     if untracked:
         cwd = None

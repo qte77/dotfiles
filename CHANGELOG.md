@@ -169,7 +169,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `.claude/hooks/rm-guard.py`: a relative tool-cache target (`rm -rf node_modules`) passed whatever directory it
   landed in. It now passes only when the hook takes that directory as known and it is inside the roots or
   `/workspaces`, after `realpath`. The directory counts as unknown, and the target asks, for the `cd`, `pushd`,
-  `popd`, `source`, `env -C` and multi-line forms listed in `rm-guard.md`, also when the word is split by quoting;
+  `popd`, `source`, `env -C` and multi-line forms listed in `rm-guard.md`, also when the word is split by quoting
+  or by a `$` before a quote (`c$'d'`);
   the tracking is a best effort with known gaps listed there. A relative glob (`rm -rf wt/ab*`) now always asks;
   before, it could pass depending on the hook's own working directory. A command name split by quoting, a
   backslash or a line continuation, or written as `$'rm'` (`r\m -rf /workspaces/q`, `m''v a b`, also behind

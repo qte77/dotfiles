@@ -167,6 +167,14 @@ check ask "D=/tmp/rmg-test; export D=/etc; cd \$D; rm -rf node_modules" /home/vs
 check ask "D=/tmp/rmg-test; unset D; cd \$D; rm -rf node_modules" /home/vscode
 check ask "source ./x.sh; rm -rf node_modules" /tmp/rmg-test
 check ask ". ./x.sh; rm -rf node_modules" /tmp/rmg-test
+# a cd name split with a $ before a quote is a cd to bash; a $cd word may be a variable: unknown either way
+check ask "c\$'d' /etc; rm -rf node_modules" /tmp/rmg-test
+check ask "c\$\"d\" /etc; rm -rf node_modules" /tmp/rmg-test
+check ask "c\$'d' /etc && rm -rf node_modules" /tmp/rmg-test
+check ask "\$'c'd /etc; rm -rf node_modules" /tmp/rmg-test
+check ask "c\$''d /etc; rm -rf node_modules" /tmp/rmg-test
+check ask "c\$\"\"d /etc && rm -rf node_modules" /tmp/rmg-test
+check ask "\$cd /tmp/rmg-test; rm -rf node_modules" /etc
 check ask "rm -rf node_modules"
 ln -sfn /etc /tmp/rmg-test/link
 check ask "rm -rf link/node_modules" /tmp/rmg-test

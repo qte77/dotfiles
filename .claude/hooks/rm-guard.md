@@ -25,8 +25,9 @@ not followed, because bash looks it up in `CDPATH` first; nor is a `cd` to a var
 `env -C`/`--chdir`, `sudo -D`/`--chdir`, a `cd` on a line of a multi-line command, or a `cd` that may not run (after
 `&&` or `||`, or before `||`), may run in a subshell (in a pipeline or before a single `&`) or is not its segment's
 first word (`then cd`, `{ cd`, `builtin cd`, `eval "cd ..."`). These words are also matched with quotes and
-backslashes removed (`c\d`, `p''opd`), and any of them counts, even in a quoted message, so such commands can ask
-needlessly. The tracking is a best effort, not a proof: see "Not a security boundary" below. A relative target
+backslashes removed (`c\d`, `p''opd`); a `cd` word split by a `$` before a quote (`c$'d'`, `$'c'd`) or
+written as `$cd` also leaves the directory unknown. Any of them counts, even in a quoted message, so such
+commands can ask needlessly. The tracking is a best effort, not a proof: see "Not a security boundary" below. A relative target
 with `~`, `$VAR`, backticks or a glob still prompts. A relative target the parser cannot place also prompts
 instead of being denied: as the last word before a closing `)` (`(rm foo)`; `( rm foo )` and `(rm foo; ls)` are
 denied), after `env -u X` or `xargs`, an `rm` or `rmdir` after an `ln` or `cp -s` in the same command (an `mv` there is
