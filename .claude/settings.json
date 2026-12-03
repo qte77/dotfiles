@@ -20,6 +20,18 @@
           }
         ]
       }
+    ],
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear|fork",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I /home/vscode/.claude/hooks/due-check.py",
+            "timeout": 10
+          }
+        ]
+      }
     ]
   },
   "attribution": {
