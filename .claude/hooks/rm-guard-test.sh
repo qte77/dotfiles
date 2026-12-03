@@ -7,13 +7,18 @@ run() {  # run <command> [cwd]: print the hook's JSON output (empty when it pass
   jq -cn --arg c "$1" --arg d "${2:-}" '{tool_name:"Bash",tool_input:{command:$c}} + (if $d == "" then {} else {cwd:$d} end)' | python3 -I "$hook"
 }
 # No case wants allow, so an allow on any case fails as a mismatch: the hook must never return allow.
-check() {  # check <pass|ask|deny> <command> [cwd]
-  local want=$1 cmd=$2 cwd=${3:-} out got
-  out=$(run "$cmd" "$cwd")
-  got=$(printf '%s' "$out" | jq -r '.hookSpecificOutput.permissionDecision // empty' 2>/dev/null)
-  [ -n "$out" ] && [ -z "$got" ] && got=malformed
+verdict() {  # verdict <want> <label> <hook output>: record a mismatch
+  local got
+  got=$(printf '%s' "$3" | jq -r '.hookSpecificOutput.permissionDecision // empty' 2>/dev/null)
+  [ -n "$3" ] && [ -z "$got" ] && got=malformed
   [ -z "$got" ] && got=pass
-  if [ "$got" != "$want" ]; then fail=1; printf 'FAIL want=%s got=%s: %s\n' "$want" "$got" "$(printf '%s' "$cmd" | tr '\n' '~')"; fi
+  if [ "$got" != "$1" ]; then fail=1; printf 'FAIL want=%s got=%s: %s\n' "$1" "$got" "$(printf '%s' "$2" | tr '\n' '~')"; fi
+}
+check() {  # check <pass|ask|deny> <command> [cwd]
+  verdict "$1" "$2" "$(run "$2" "${3:-}")"
+}
+check_raw() {  # check_raw <pass|ask|deny> <hook input JSON>: for input a bash string cannot hold (NUL)
+  verdict "$1" "$2" "$(printf '%s' "$2" | python3 -I "$hook")"
 }
 nl=$'\n'
 # --- scratch roots: free
@@ -136,6 +141,32 @@ check ask "false && cd /tmp/rmg-test; rm -rf node_modules" /etc
 check ask "builtin cd /tmp/rmg-test; rm -rf node_modules" /etc
 check ask "if true; then cd /etc; fi; rm -rf node_modules" /workspaces/qte77
 check ask "{ cd /etc; rm -rf node_modules; }" /workspaces/qte77
+# a cd on its own line may sit after an operator or inside a keyword, function or heredoc: unknown (F2)
+check ask "false &&${nl}cd /tmp/rmg-test${nl}rm -rf node_modules" /home/vscode
+check ask "true |${nl}cd /tmp/rmg-test${nl}rm -rf node_modules" /home/vscode
+check ask "if false${nl}then${nl}cd /tmp/rmg-test${nl}fi${nl}rm -rf node_modules" /home/vscode
+check ask "f() {${nl}cd /tmp/rmg-test${nl}}${nl}rm -rf node_modules" /home/vscode
+check ask "bash <<EOF${nl}cd /tmp/rmg-test${nl}EOF${nl}rm -rf node_modules" /home/vscode
+check ask "cd /tmp/rmg-test || rm -rf node_modules" /home/vscode
+check pass "rm -rf node_modules${nl}echo done" /tmp/rmg-test
+# a split cd, pushd or popd, and a wrapper that changes directory, leave it unknown too (F3)
+check ask "builtin c\\d /etc; rm -rf node_modules" /tmp/rmg-test
+check ask "eval c\\d /etc; rm -rf node_modules" /tmp/rmg-test
+check ask "false && c\\d /tmp/rmg-test; rm -rf node_modules" /home/vscode
+check ask "true | c''d /tmp/rmg-test; rm -rf node_modules" /home/vscode
+check ask "p\\ushd /etc; rm -rf node_modules" /tmp/rmg-test
+check ask "p''opd; rm -rf node_modules" /tmp/rmg-test
+check ask "env --chdir=/etc rm -rf node_modules" /tmp/rmg-test
+check ask "env -C/etc rm -rf node_modules" /tmp/rmg-test
+check ask "sudo --chdir=/etc rm -rf node_modules" /tmp/rmg-test
+check pass "c\\d /tmp/rmg-test && rm -rf node_modules" /home/vscode
+# where bash lands can differ from a literal reading: CDPATH, a variable, a sourced script (F4)
+check ask "CDPATH=/etc; cd work; rm -rf node_modules" /tmp/rmg-test
+check pass "cd ./work && rm -rf node_modules" /tmp/rmg-test
+check ask "D=/tmp/rmg-test; export D=/etc; cd \$D; rm -rf node_modules" /home/vscode
+check ask "D=/tmp/rmg-test; unset D; cd \$D; rm -rf node_modules" /home/vscode
+check ask "source ./x.sh; rm -rf node_modules" /tmp/rmg-test
+check ask ". ./x.sh; rm -rf node_modules" /tmp/rmg-test
 check ask "rm -rf node_modules"
 ln -sfn /etc /tmp/rmg-test/link
 check ask "rm -rf link/node_modules" /tmp/rmg-test
@@ -158,6 +189,25 @@ check deny "r\"\"m -rf work"
 check pass 'r\m -rf /tmp/x/y'
 check deny $'r\\m -rf /workspaces/q \uE000'
 check deny $'m\'\'v /workspaces/q /tmp/x/y \uE000'
+# a name split by backslash-newline: bash joins the continuation first (review of dotfiles#50, F1)
+check ask "r\\${nl}m -rf /workspaces/q"
+check ask "m\\${nl}v /workspaces/q /tmp/x/y"
+check deny $'r\\\nm -rf /workspaces/q \uE000'
+check ask "r\\${nl}m -rf /workspaces/q 'unterminated"
+# ANSI-C and locale quoting of the name ($'rm', $"rm") is still that command (F6)
+check ask "\$'rm' -rf /workspaces/q"
+check ask "\$\"rm\" -rf /workspaces/q"
+check ask "r\$'m' -rf /workspaces/q"
+check ask "timeout 30 \$'rm' -rf /workspaces/q"
+# a command that passes the name gate but cannot be parsed asks, whatever comes before the name (F5)
+ansi="echo \$'\\''"
+check ask "$ansi; timeout 30 r\\m -rf /workspaces/q"
+check ask "$ansi; timeout 30 rm -rf /workspaces/q"
+check ask "$ansi; env -u X rm -rf /workspaces/q"
+check ask "$ansi; if true; then rm -rf /workspaces/q; fi"
+check ask "$ansi; { rm -rf /workspaces/q; }"
+check ask "$ansi; ! rm -rf /workspaces/q"
+check ask "$ansi; X='a b' rm -rf /workspaces/q"
 # --- parser hardening (2026-11-22 security review findings)
 check deny 'rm -rf /tmp/x "#" /workspaces/q'
 check deny "rm -rf /tmp/x '#' /workspaces/q"
@@ -268,5 +318,8 @@ check pass 'git commit -m "a; b && c | d" && rm -rf /tmp/x/y'
 check pass 'rm -rf "/tmp/x/a;b"'
 check pass "find /tmp/x -name '*.pyc' -exec rm -f {} \;"
 check ask 'echo "a|b"; rm -rf /workspaces/q'
+# --- a cwd field the hook cannot use (NUL, lone surrogate) leaves the directory unknown: ask (review of dotfiles#50)
+check_raw ask '{"tool_name":"Bash","tool_input":{"command":"rm -rf node_modules"},"cwd":"/tmp/\u0000"}'
+check_raw ask '{"tool_name":"Bash","tool_input":{"command":"rm -rf node_modules"},"cwd":"/tmp/\ud800"}'
 [ "$fail" -eq 0 ] && echo "rm-guard: all cases OK"
 exit "$fail"

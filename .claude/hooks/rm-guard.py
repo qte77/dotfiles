@@ -38,11 +38,10 @@ UNSAFE = re.compile(r"[$`~{}()<>*?\[\]]")
 GLOB_ONLY = re.compile(r"[*?\[\]]")
 # Reason: the session scratch tree is shared by every live session; only paths below a session dir pass.
 SHARED = re.compile(r"^/tmp/claude-\d+(/[^/]+){0,2}$")
-SEPARATORS = re.compile(r"&&|\|\||\|&|[;|&\n]")
-CMD_AT_START = re.compile(
-    r"^(?:\w+=\S*\s+|(?:command|builtin|nice|nohup|time|timeout|stdbuf|xargs|noglob|sudo|env)\s+(?:-\S+\s+)*)*"
-    r"(?:\S*/)?(?:rm|rmdir|mkdir|mv)(?:\s|$)"
-)
+GUARDED = re.compile(r"\b(rm|rmdir|mkdir|mv)\b")
+CD_WORD = re.compile(r"(?<![\w/.-])cd(?![\w/.-])")
+# Reason: env -C/--chdir and sudo -D/--chdir run the command in another directory, like a cd.
+CHDIR_OPTION = re.compile(r"\b(?:env|sudo)\s(?:[^;&|\n]*\s)?(?:-[A-Za-z]*[CD]|--chdir)")
 OPERATORS = {"&&", "||", ";", "|", "|&", "&", ";;", "\n"}
 
 
@@ -62,6 +61,25 @@ def inside_roots(path: str, roots: tuple[str, ...] = ROOTS) -> bool:
 
 HEREDOC = re.compile(r"(\S*)[ \t]*<<-?[ \t]*(['\"]?)(\w+)\2[^\n]*\n(.*?)\n[ \t]*\3[ \t]*(?=\n|$)", re.S)
 SHELLS = {"bash", "sh", "zsh", "dash"}
+
+
+def unquote(command: str) -> str:
+    """The words as bash joins them: continuations joined, then `$` before a quote, quotes and backslashes dropped.
+
+    Reason: quoting can split a name (`r\\m`, `m''v`, `r\\<newline>m`, `$'rm'`) and bash still runs it as that name.
+    """
+    return re.sub(r"['\"\\]", "", re.sub(r"\$(?=['\"])", "", command.replace("\\\n", "")))
+
+
+def usable_dir(cwd: object) -> str | None:
+    """The harness cwd when it is an absolute path the OS accepts; None (unknown) for anything else."""
+    if not isinstance(cwd, str) or not os.path.isabs(cwd) or "\0" in cwd:
+        return None
+    try:
+        os.fsencode(cwd)
+    except UnicodeEncodeError:
+        return None
+    return cwd
 
 
 def strip_heredocs(command: str) -> str:
@@ -185,14 +203,16 @@ def record_assignments(words: list[str], env: dict[str, str]) -> bool:
     return True
 
 
-def track_cd(words: list[str], cwd: str | None, env: dict[str, str], subshells: bool) -> str | None:
+def track_cd(words: list[str], cwd: str | None) -> str | None:
     """Return the working directory after a literal `cd`; None (unknown) for anything not statically certain."""
-    if subshells:
-        return None  # Reason: a cd inside ( ... ) does not outlive the subshell; we cannot see where it ends.
     if len(words) == 1:
         return os.path.expanduser("~")
-    dest = expand(words[1], env)
-    if len(words) > 2 or dest == "-" or UNSAFE.search(dest) or cwd is None and not os.path.isabs(dest):
+    dest = words[1]
+    # Reason: a variable can be changed in ways not tracked here (export, declare, for, read, unset, +=), and bash
+    # looks a bare relative name up in CDPATH first; only an absolute path or one starting with . or .. is literal.
+    if not (os.path.isabs(dest) or dest in (".", "..") or dest.startswith(("./", "../"))):
+        return None
+    if len(words) > 2 or UNSAFE.search(dest) or cwd is None and not os.path.isabs(dest):
         return None
     dest = os.path.realpath(os.path.join(cwd or "/", dest))
     # Reason: "cd /missing; rm x" would run rm in the old directory; only trust a cd that will succeed.
@@ -330,6 +350,9 @@ def outside_target(words: list[str], env: dict[str, str] | None = None, cwd: str
     """Return a reason when this rm/rmdir/mkdir/mv touches something outside ROOTS, else None."""
     cmd, operands, via_xargs, saw_wrapper = command_word(words)
     if cmd not in COMMANDS:
+        # Reason: ANSI-C or locale quoting (`$'rm'`, `r$'m'`, `$"rm"`) reaches shlex as `$rm`; bash runs rm.
+        if cmd.replace("$", "") in COMMANDS:
+            return f"command word '{cmd}' may run {cmd.replace('$', '')}"
         # Reason: wrapper options that take a value ("timeout -s KILL rm", "env -u X rm") shift the command word;
         # if a guarded name still follows a wrapper, the parse is not certain, so ask.
         if saw_wrapper and any(os.path.basename(w) in COMMANDS for w in words):
@@ -357,28 +380,40 @@ def makes_symlink(words: list[str]) -> bool:
     return "cp" in names and any(w in ("-s", "--symbolic-link") or re.match(r"^-[a-zA-Z]*s", w) for w in words)
 
 
+def cd_untracked(text: str) -> bool:
+    """True for a cd that may not run (after && or ||, or before ||), may run in a subshell (in a pipeline or
+    before a single &; zsh runs the last pipe element in the current shell) or is not its segment's first word
+    (`then cd`, `{ cd`, `builtin cd`, `eval "cd ..."`)."""
+    parts = ["", *re.split(r"(&&|\|\||\|&|[;|&\n])", protect_operators(text)), ""]
+    return any(CD_WORD.search(parts[i]) and (
+        not re.match(r"[\s(]*cd(?![\w/.-])", parts[i]) or parts[i - 1] in ("&&", "||") or parts[i + 1] == "||"
+        or {parts[i - 1], parts[i + 1]} & {"|", "|&", "&"}) for i in range(1, len(parts) - 1, 2))
+
+
 def segment_reasons(parsed: list[list[str]], command: str, cwd: str | None) -> list[str]:
     """Walk the segments in order, tracking literal assignments, cd and symlink creation; collect ask reasons."""
     env: dict[str, str] = {}
     reasons = []
-    subshells = bool(any(w.startswith("(") for words in parsed for w in words)
-                     or re.search(r"\b(pushd|popd)\b", command))
-    # Reason: a cd that may not run (after && or ||), may run in a subshell (in a pipeline or before a single &; zsh
-    # runs the last pipe element in the current shell) or is not its segment's first word (`then cd`, `{ cd`,
-    # `builtin cd`, `eval "cd ..."`) leaves the directory unknown, so the whole command is judged without one.
-    parts = ["", *re.split(r"(&&|\|\||\|&|[;|&\n])", protect_operators(command)), ""]
-    untracked = any(re.search(r"(?<![\w/.-])cd(?![\w/.-])", parts[i]) and (
-        not re.match(r"[\s(]*cd(?![\w/.-])", parts[i]) or parts[i - 1] in ("&&", "||")
-        or {parts[i - 1], parts[i + 1]} & {"|", "|&", "&"}) for i in range(1, len(parts) - 1, 2))
+    # Reason: the detectors also run on the unquoted text, so a split name (`c\\d`, `p''opd`) is still seen.
+    texts = (command, unquote(command))
+    # Reason: a subshell, pushd, popd, a sourced script or a wrapper option that changes directory moves the
+    # directory in ways not tracked here.
+    untracked = bool(any(w.startswith("(") for words in parsed for w in words)
+                     or any(command_word(words)[0] in (".", "source") for words in parsed)
+                     or any(re.search(r"\b(pushd|popd)\b", t) or CHDIR_OPTION.search(t) for t in texts)
+                     # Reason: a cd on its own line can follow an operator, keyword, function or heredoc on an
+                     # earlier line, which the per-line check below cannot see.
+                     or "\n" in command.strip() and any(CD_WORD.search(t) for t in texts)
+                     or any(cd_untracked(t) for t in texts))
     symlinked = False
-    if subshells or untracked:
-        cwd = None  # Reason: pushd, popd, ( ... ) and the cd forms above change the directory in untracked ways.
+    if untracked:
+        cwd = None
     for words in parsed:
         # Reason: "D=/tmp/x; mkdir -p $D" is a common agent idiom; literal assignments are resolved, not guessed.
         if record_assignments(words, env):
             continue
         if words[0].lstrip("({") == "cd":
-            cwd = None if untracked else track_cd([w.lstrip("({") for w in words], cwd, env, subshells)
+            cwd = None if untracked else track_cd([w.lstrip("({") for w in words], cwd)
             continue
         # Reason: a symlink made earlier in the same command does not exist yet when realpath runs.
         if makes_symlink(words):
@@ -397,7 +432,7 @@ def main() -> None:
     command = (data.get("tool_input") or {}).get("command", "")
     # Reason: quoting or a backslash can split the name (`r\m`, `m''v`) and bash still runs it, so the gate also
     # tests the command with quotes and backslashes removed.
-    if not re.search(r"\b(rm|rmdir|mkdir|mv)\b", command + "\n" + re.sub(r"['\"\\]", "", command)):
+    if not GUARDED.search(command + "\n" + unquote(command)):
         return
     command = strip_heredocs(command)
     # Reason: bash joins backslash-newline continuations before splitting words; do the same.
@@ -407,20 +442,15 @@ def main() -> None:
     command = FD_REDIRECT.sub(" ", command)
     if any(c in RESTORE for c in command):
         # Reason: a stand-in already in the input cannot be told from a protected operator, so the command is not
-        # split at all. The narrow unparseable check below misses wrapped forms (`timeout 30 rm ...`) and guarded
-        # commands in a later segment, so it must not be the fallback here.
+        # split at all: a guarded name anywhere in it denies (rm, rmdir, mv) or asks (mkdir).
         reason = "command contains a reserved character (U+E000 to U+E003); remove it"
-        # Reason: quoting can split the name (`r\m`, `m''v`) and bash still runs it; test with quotes removed.
-        bare = re.sub(r"['\"\\]", "", command)
-        reasons = [Deny(reason) if re.search(r"\b(rm|rmdir|mv)\b", bare) else reason]
+        reasons = [Deny(reason) if re.search(r"\b(rm|rmdir|mv)\b", unquote(command)) else reason]
     elif (parsed := segments(command)) is None:
-        # Reason: only an unparseable command that visibly starts a guarded segment is suspicious;
-        # quotes or heredocs that merely mention the commands (commit messages, greps) pass through.
-        lines = (part.strip() for part in SEPARATORS.split(command + "\n" + re.sub(r"['\"\\]", "", command)))
-        reasons = ["command could not be parsed"] if any(CMD_AT_START.match(p) for p in lines) else []
+        # Reason: a guarded name can hide behind any prefix (`timeout 30`, `if true; then`, `{`) in text shlex
+        # cannot split, so an unparseable command that names one always asks.
+        reasons = ["command could not be parsed"]
     else:
-        cwd = data.get("cwd")
-        reasons = segment_reasons(parsed, command, cwd if isinstance(cwd, str) and os.path.isabs(cwd) else None)
+        reasons = segment_reasons(parsed, command, usable_dir(data.get("cwd")))
     reason = first(reasons)
     if reason:
         print(json.dumps({"hookSpecificOutput": {

@@ -16,19 +16,26 @@ Owner policy (2026-11-22). Lives in the user-level Claude Code config (`~/.claud
 
 Relative targets are denied, not prompted: the hook does not guess the working directory. Claude sees the reason
 "use an absolute path for '<target>' (relative targets are denied)" and retries with an absolute path, which the rows
-above then judge. Exceptions: a relative tool-cache path (`rm -rf node_modules`) still passes when the directory it lands in is known
-and inside the roots or `/workspaces`. The directory is the session's, or the last `cd` with a literal target that
-exists. It is not known, and the cache target asks, when the input has no `cwd`, or when the command holds `pushd`,
-`popd`, `( ... )` or a `cd` that may not run (after `&&` or `||`), may run in a subshell (in a pipeline or before a
-single `&`), cannot be resolved, or is not its segment's first word (`then cd`, `{ cd`, `builtin cd`,
-`eval "cd ..."`). Any word `cd` counts, even in a quoted message, so such commands can ask needlessly. A relative target
+above then judge. Exceptions: a relative tool-cache path (`rm -rf node_modules`) still passes when the hook takes the
+directory it lands in as known and inside the roots or `/workspaces`. That directory is the session's `cwd`, or the
+last `cd` to an absolute path, or to one starting with `./` or `../`, that exists. A bare relative name (`cd sub`) is
+not followed, because bash looks it up in `CDPATH` first; nor is a `cd` to a variable, which may have been changed by
+`export`, `unset` or a loop. The directory is unknown, and the cache target asks, when the input has no usable `cwd`
+(missing, relative, or holding a NUL), or when the command holds `pushd`, `popd`, `( ... )`, `source` or `.`,
+`env -C`/`--chdir`, `sudo -D`/`--chdir`, a `cd` on a line of a multi-line command, or a `cd` that may not run (after
+`&&` or `||`, or before `||`), may run in a subshell (in a pipeline or before a single `&`) or is not its segment's
+first word (`then cd`, `{ cd`, `builtin cd`, `eval "cd ..."`). These words are also matched with quotes and
+backslashes removed (`c\d`, `p''opd`), and any of them counts, even in a quoted message, so such commands can ask
+needlessly. The tracking is a best effort, not a proof: see "Not a security boundary" below. A relative target
 with `~`, `$VAR`, backticks or a glob still prompts. A relative target the parser cannot place also prompts
 instead of being denied: as the last word before a closing `)` (`(rm foo)`; `( rm foo )` and `(rm foo; ls)` are
 denied), after `env -u X` or `xargs`, an `rm` or `rmdir` after an `ln` or `cp -s` in the same command (an `mv` there is
-denied), or in an unparseable command (`rm foo 'unterminated`). A command with both a denied and a prompted target is denied.
+denied), or in a command the parser cannot split (`rm foo 'unterminated`). A command with both a denied and a prompted
+target is denied.
 
-Also always a prompt: `~`, backticks, unresolved `$VAR`, `..` in an absolute target (a relative `..` target of `rm`, `rmdir` or `mv` is denied; `mkdir` asks for any `..`), globs outside a folder strictly below a scratch root (e.g. `rm $S/*.md` in a session scratchpad passes; directly in a root only with a literal stem such as `/tmp/mdcase.*`; `/tmp/*`, `/tmp/claude*`, `~/wt/*`, `.*` and globs in repos ask) in a target, `xargs rm`, and an unparseable command
-that visibly starts with one of these commands.
+Also always a prompt: `~`, backticks, unresolved `$VAR`, `..` in an absolute target (a relative `..` target of `rm`, `rmdir` or `mv` is denied; `mkdir` asks for any `..`), globs outside a folder strictly below a scratch root (e.g. `rm $S/*.md` in a session scratchpad passes; directly in a root only with a literal stem such as `/tmp/mdcase.*`; `/tmp/*`, `/tmp/claude*`, `~/wt/*`, `.*` and globs in repos ask) in a target, `xargs rm`, and any command the parser cannot split
+(an unterminated quote, or `$'\''`, which shlex cannot read) that names one of these commands anywhere, even in a
+message.
 
 Parser hardening (2026-11-22, from a security review): shell comments are stripped quote-aware (a quoted `#` stays an
 operand), backslash-newline continuations are joined first, operands with control characters ask, a wrapper whose
@@ -44,8 +51,8 @@ denied: no real file has that name, and it was how a crafted command hid the ope
 that operand, so the operands after it are not examined; the whole command is denied.
 The parser marks quoted operators with the private-use characters U+E000 to U+E003, so a command that already
 contains one is not parsed: it is denied when it names `rm`, `rmdir` or `mv`, asks when it names only `mkdir`, and
-passes when it names none (`echo <U+E000>`). The name is matched with quotes and backslashes removed, so `r\m` and
-`m''v` count. A mere mention is enough: `git commit -m
+passes when it names none (`echo <U+E000>`). The name is matched after joining backslash-newline continuations and
+removing quotes, backslashes and a `$` before a quote, so `r\m`, `m''v`, `r\<newline>m` and `$'rm'` count. A mere mention is enough: `git commit -m
 "rm old <U+E000>"` is denied too. These are private-use code points, so real commands should rarely hold them.
 
 ## How it is built
@@ -60,12 +67,17 @@ passes when it names none (`echo <U+E000>`). The name is matched with quotes and
    target with `realpath` and returns "ask" when one falls outside the policy, or "deny" for a relative `rm`,
    `rmdir` or `mv` target (the reason goes to Claude; an "ask" reason goes to the user, per
    code.claude.com/docs/en/hooks). It never returns "allow". If it
-   crashes, all Bash is blocked (fail closed) until it is fixed.
+   crashes, `"onFailure": "block"` blocks the Bash call (fail closed). That field needs Claude Code 2.1.295 or later
+   (code.claude.com/docs/en/hooks); an older version treats the crash as a non-blocking error and runs the command.
 
 Not a security boundary: `find -delete`, `git clean`, `python3 -c`, redirects and `cp` still change files without
-these commands. A command name split by quoting or a backslash (`r\m -rf /workspaces/q`, `m''v a b`) is parsed as
-that command, also behind a wrapper (`timeout`, `env`, `xargs`, `sudo`) or a path (`/bin/r\m`), but a name built by expansion (`$'\x72m'`, `${X}m`) is not seen: the hook stays silent and the normal
-permission rules decide. Repos that track their own `.claude/settings.json` with `rm`/`mkdir` ask rules keep prompting.
+these commands. A command name split by quoting, a backslash or a line continuation (`r\m -rf /workspaces/q`,
+`m''v a b`, `r\<newline>m`), or quoted as `$'rm'` or `$"rm"`, is checked as that command, also behind a wrapper
+(`timeout`, `env`, `xargs`, `sudo`) or a path (`/bin/r\m`). A name built by expansion (`$'\x72m'`, `${X}m`,
+`r$@m`, backticks, a glob such as `/bin/r?`) is not seen: the hook stays silent and the normal permission rules
+decide. Directory tracking for relative cache targets misses a command word taken from a variable (`$X /etc`) and a
+function or alias defined in an earlier command. Variable-built target lists, `exec rm`, and `rm` inside a
+function body, `$( )` or a `case` arm are not checked yet (dotfiles#51). Repos that track their own `.claude/settings.json` with `rm`/`mkdir` ask rules keep prompting.
 
 ## Changing it
 
