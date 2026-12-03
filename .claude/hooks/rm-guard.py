@@ -195,55 +195,66 @@ def closing(text: str, i: int, char: str, escapes: bool) -> int:
     return i
 
 
+def opens_substitution(text: str, i: int, dq: bool, literal: bool) -> bool:
+    """True when $( starts at i, or <( or >( outside quotes (process substitution is literal inside double quotes)."""
+    return text.startswith("$(", i) or (not (dq or literal) and text[i] in "<>" and text.startswith("(", i + 1))
+
+
+def quote_step(text: str, i: int, dq: bool, literal: bool) -> tuple[int, bool]:
+    """At a quote character: toggle double quotes, or return the index of a single-quoted string's closing quote."""
+    if literal or text[i] not in "'\"":
+        return i, dq
+    if text[i] == '"':
+        return i, not dq
+    # Reason: inside $'...' a backslash escapes a quote; inside '...' nothing does.
+    return (i, dq) if dq else (closing(text, i + 1, "'", escapes=text[i - 1:i] == "$"), dq)
+
+
+def scan(text: str, i: int, level: int, literal: bool, bodies: list[tuple[int, str]]) -> int:
+    """Collect (level, body) for each substitution from i; inside a $( ) (level > 0) return the index after its ')'."""
+    if level > MAX_DEPTH:
+        raise ValueError("nested too deeply")
+    dq, depth, n = False, 0, len(text)
+    while i < n:
+        c = text[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c == "`":
+            j = closing(text, i + 1, "`", escapes=True)
+            bodies.append((level, re.sub(r"\\([\\`$])", r"\1", text[i + 1:j])))
+            i = j + 1
+            continue
+        if opens_substitution(text, i, dq, literal):
+            end = scan(text, i + 2, level + 1, False, bodies)
+            bodies.append((level, text[i + 2:end - 1]))
+            i = end
+            continue
+        i, dq = quote_step(text, i, dq, literal)
+        inner = level > 0 and not dq
+        if inner and c == ")" and not depth:
+            return i + 1
+        if inner:
+            depth += {"(": 1, ")": -1}.get(c, 0)
+        i += 1
+    if level or dq:
+        raise ValueError("unterminated substitution or quote")
+    return n
+
+
 def substitutions(text: str, literal: bool = False) -> list[str] | None:
     """The bodies of the outermost $( ), backtick, <( ) and >( ) substitutions in text; None when one is unterminated.
 
     Reason: bash runs these bodies as commands even inside double quotes or an assignment value, where the segment
-    walk only sees one data word. literal: quotes are plain characters (an unquoted heredoc body).
+    walk only sees one data word. literal: quotes are plain characters (an unquoted heredoc body). Nested bodies are
+    left to the caller, which checks each outer body again as a command.
     """
-    bodies: list[str] = []
-
-    def walk(i: int, level: int, literal: bool) -> int:
-        """Scan from i; inside a $( ) (level > 0) return the index after its closing parenthesis."""
-        if level > MAX_DEPTH:
-            raise ValueError("nested too deeply")
-        dq, depth, n = False, 0, len(text)
-        while i < n:
-            c = text[i]
-            if c == "\\":
-                i += 2
-                continue
-            if c == "`":
-                j = closing(text, i + 1, "`", escapes=True)
-                if not level:
-                    bodies.append(re.sub(r"\\([\\`$])", r"\1", text[i + 1:j]))
-                i = j + 1
-                continue
-            if text.startswith("$(", i) or (not (dq or literal) and c in "<>" and text.startswith("(", i + 1)):
-                end = walk(i + 2, level + 1, False)
-                if not level:
-                    bodies.append(text[i + 2:end - 1])
-                i = end
-                continue
-            if c == '"' and not literal:
-                dq = not dq
-            elif c == "'" and not (literal or dq):
-                # Reason: inside $'...' a backslash escapes a quote; inside '...' nothing does.
-                i = closing(text, i + 1, "'", escapes=i > 0 and text[i - 1] == "$")
-            elif level and c in "()" and not dq:
-                if c == ")" and not depth:
-                    return i + 1
-                depth += 1 if c == "(" else -1
-            i += 1
-        if level or dq:
-            raise ValueError("unterminated substitution or quote")
-        return n
-
+    bodies: list[tuple[int, str]] = []
     try:
-        walk(0, 0, literal)
+        scan(text, 0, 0, literal, bodies)
     except ValueError:
         return None
-    return bodies
+    return [body for level, body in bodies if not level]
 
 
 VAR_REF = re.compile(r"\$(?:\{(\w+)\}|(\w+))")
@@ -510,6 +521,50 @@ def names_command(words: list[str], names: set[str]) -> bool:
     return any(os.path.basename(part) in names for w in words for part in re.split(r"[(){}]", w))
 
 
+FUNCTION_DEFINED = "a function is defined in this command; its body runs later with values not tracked here"
+CASE_ARMS = "a case statement runs its arms by pattern, which is not tracked here"
+
+
+def deferral(words: list[str]) -> str | None:
+    """The reason that starts deferred asking at this segment: a function definition or a case statement."""
+    if defines_function(words):
+        return FUNCTION_DEFINED
+    return CASE_ARMS if command_word(words)[0] == "case" else None
+
+
+def deferred_asks(words: list[str]) -> bool:
+    """Under a deferral, rm, rmdir and mv always ask.
+
+    Reason: mkdir only creates, so a plain mkdir is still checked as usual; one hidden behind a header or pattern
+    word (`f() { mkdir`, `x) mkdir`) is not parsed, so it asks.
+    """
+    hidden_mkdir = names_command(words, {"mkdir"}) and command_word(words)[0] != "mkdir"
+    return names_command(words, COMMANDS - {"mkdir"}) or hidden_mkdir
+
+
+def deferred_reasons(words: list[str], deferred: str | None) -> list[str]:
+    """The deferral reason when this segment runs rm, rmdir or mv, or a mkdir hidden behind a header or pattern."""
+    return [deferred] if deferred and deferred_asks(words) else []
+
+
+def untracked_directory(parsed: list[list[str]], command: str) -> bool:
+    """True when the command may change directory in a way segment_reasons cannot follow."""
+    # Reason: the detectors also run on the unquoted text, so a split name (`c\\d`, `p''opd`) is still seen.
+    texts = (command, unquote(command))
+    # Reason: a subshell, pushd, popd, a sourced script or a wrapper option that changes directory moves the
+    # directory in ways not tracked here.
+    return bool(any(w.startswith("(") for words in parsed for w in words)
+                or any(command_word(words)[0] in (".", "source") for words in parsed)
+                or any(re.search(r"\b(pushd|popd)\b", t) or CHDIR_OPTION.search(t) for t in texts)
+                # Reason: a cd on its own line can follow an operator, keyword, function or heredoc on an
+                # earlier line, which the per-line check below cannot see.
+                or "\n" in command.strip() and any(CD_WORD.search(t) for t in texts)
+                or any(cd_untracked(t) for t in texts)
+                # Reason: shlex keeps the $ of a $-quote (`c$'d'` gives `c$d`), so a cd split that way is
+                # missed above; a `$cd` word may be a variable instead, so the directory is unknown either way.
+                or any(w != "cd" and w.replace("$", "") == "cd" for w in (ws[0].lstrip("({") for ws in parsed)))
+
+
 def segment_reasons(parsed: list[list[str]], command: str, cwd: str | None) -> list[str]:
     """Walk the segments in order, tracking literal assignments, cd and symlink creation; collect ask reasons."""
     env: dict[str, str] = {}
@@ -518,20 +573,7 @@ def segment_reasons(parsed: list[list[str]], command: str, cwd: str | None) -> l
     # Reason (dotfiles#51): a function body runs later, with values and a directory not tracked here, and a case arm
     # runs by pattern with its command after the pattern word; from either on, every guarded command asks.
     deferred = None
-    # Reason: the detectors also run on the unquoted text, so a split name (`c\\d`, `p''opd`) is still seen.
-    texts = (command, unquote(command))
-    # Reason: a subshell, pushd, popd, a sourced script or a wrapper option that changes directory moves the
-    # directory in ways not tracked here.
-    untracked = bool(any(w.startswith("(") for words in parsed for w in words)
-                     or any(command_word(words)[0] in (".", "source") for words in parsed)
-                     or any(re.search(r"\b(pushd|popd)\b", t) or CHDIR_OPTION.search(t) for t in texts)
-                     # Reason: a cd on its own line can follow an operator, keyword, function or heredoc on an
-                     # earlier line, which the per-line check below cannot see.
-                     or "\n" in command.strip() and any(CD_WORD.search(t) for t in texts)
-                     or any(cd_untracked(t) for t in texts)
-                     # Reason: shlex keeps the $ of a $-quote (`c$'d'` gives `c$d`), so a cd split that way is
-                     # missed above; a `$cd` word may be a variable instead, so the directory is unknown either way.
-                     or any(w != "cd" and w.replace("$", "") == "cd" for w in (ws[0].lstrip("({") for ws in parsed)))
+    untracked = untracked_directory(parsed, command)
     symlinked = False
     if untracked:
         cwd = None
@@ -539,17 +581,10 @@ def segment_reasons(parsed: list[list[str]], command: str, cwd: str | None) -> l
         # Reason: "D=/tmp/x; mkdir -p $D" is a common agent idiom; literal assignments are resolved, not guessed.
         if record_assignments(words, env, unknown):
             continue
-        if deferred is None and defines_function(words):
-            deferred = "a function is defined in this command; its body runs later with values not tracked here"
+        if (deferred := deferred or deferral(words)) == FUNCTION_DEFINED:
             untracked, cwd = True, None
-        elif deferred is None and command_word(words)[0] == "case":
-            deferred = "a case statement runs its arms by pattern, which is not tracked here"
-        # Reason: mkdir only creates, so a plain mkdir after the definition is still checked as usual; one hidden
-        # behind a header or pattern word (`f() { mkdir`, `x) mkdir`) is not parsed, so it asks.
-        if deferred and (names_command(words, COMMANDS - {"mkdir"})
-                         or (names_command(words, {"mkdir"}) and command_word(words)[0] != "mkdir")):
-            # Reason: the usual check still runs, so a relative target keeps its deny.
-            reasons.append(deferred)
+        # Reason: the usual check still runs, so a relative target keeps its deny.
+        reasons += deferred_reasons(words, deferred)
         if words[0].lstrip("({") == "cd":
             cwd = None if untracked else track_cd([w.lstrip("({") for w in words], cwd)
             continue
@@ -595,15 +630,21 @@ def analyze(command: str, cwd: str | None, depth: int = 0) -> list[str]:
     else:
         reasons = segment_reasons(parsed, command, cwd)
     for text, literal in [(command, False), *((body, True) for body in active_bodies)]:
-        bodies = substitutions(text, literal)
-        if bodies is None:
-            reasons.append("a command substitution could not be parsed")
-            continue
-        # Reason: the scanner closes $( ) at a case pattern's ')', so the rest of that case is not seen as a body.
-        if any(re.search(r"\bcase\b", body) for body in bodies):
-            reasons.append("a case statement inside a command substitution could not be parsed with certainty")
-        for body in bodies:
-            reasons += analyze(body, None, depth + 1)
+        reasons += substitution_reasons(text, literal, depth)
+    return reasons
+
+
+def substitution_reasons(text: str, literal: bool, depth: int) -> list[str]:
+    """Check each command substitution in text as a command of its own, with the working directory unknown."""
+    bodies = substitutions(text, literal)
+    if bodies is None:
+        return ["a command substitution could not be parsed"]
+    reasons = []
+    # Reason: the scanner closes $( ) at a case pattern's ')', so the rest of that case is not seen as a body.
+    if any(re.search(r"\bcase\b", body) for body in bodies):
+        reasons.append("a case statement inside a command substitution could not be parsed with certainty")
+    for body in bodies:
+        reasons += analyze(body, None, depth + 1)
     return reasons
 
 
