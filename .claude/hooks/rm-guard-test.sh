@@ -7,18 +7,24 @@ run() {  # run <command> [cwd]: print the hook's JSON output (empty when it pass
   jq -cn --arg c "$1" --arg d "${2:-}" '{tool_name:"Bash",tool_input:{command:$c}} + (if $d == "" then {} else {cwd:$d} end)' | python3 -I "$hook"
 }
 # No case wants allow, so an allow on any case fails as a mismatch: the hook must never return allow.
-verdict() {  # verdict <want> <label> <hook output>: record a mismatch
+# A non-zero exit is a crash, never a pass: the hook only answers through its JSON output.
+verdict() {  # verdict <want> <label> <hook output> <hook exit status>: record a mismatch
   local got
   got=$(printf '%s' "$3" | jq -r '.hookSpecificOutput.permissionDecision // empty' 2>/dev/null)
   [ -n "$3" ] && [ -z "$got" ] && got=malformed
   [ -z "$got" ] && got=pass
+  [ "$4" -ne 0 ] && got="crash(exit $4)"
   if [ "$got" != "$1" ]; then fail=1; printf 'FAIL want=%s got=%s: %s\n' "$1" "$got" "$(printf '%s' "$2" | tr '\n' '~')"; fi
 }
 check() {  # check <pass|ask|deny> <command> [cwd]
-  verdict "$1" "$2" "$(run "$2" "${3:-}")"
+  local out rc
+  out=$(run "$2" "${3:-}" 2>/dev/null); rc=$?
+  verdict "$1" "$2" "$out" "$rc"
 }
 check_raw() {  # check_raw <pass|ask|deny> <hook input JSON>: for input a bash string cannot hold (NUL)
-  verdict "$1" "$2" "$(printf '%s' "$2" | python3 -I "$hook")"
+  local out rc
+  out=$(printf '%s' "$2" | python3 -I "$hook" 2>/dev/null); rc=$?
+  verdict "$1" "$2" "$out" "$rc"
 }
 nl=$'\n'
 # --- scratch roots: free

@@ -111,6 +111,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `.claude/hooks/rm-guard-test.sh`: a hook that crashed (non-zero exit, no output) was read as a pass, so a
+  broken hook still passed every `check pass` case. The exit status is now read and any non-zero exit
+  fails the case as `crash(exit N)`; a stub that exits 1 or 2 fails all cases.
 - `scripts/disk-cleanup.sh` Tier 1: an installed Claude CLI version still in use is no longer
   deleted. The running check matched the version's path against command lines, which only read
   `claude`, `claude --resume` or `claude --continue`; it now reads each process's executable.

@@ -84,7 +84,7 @@ function body, `$( )` or a `case` arm are not checked yet (dotfiles#51). Repos t
 
 - Roots: edit `ROOTS` / `CREATE_ROOTS` in `rm-guard.py` AND the allow rules together.
 - After any change: `bash ~/.claude/hooks/rm-guard-test.sh` must print "all cases OK"; add a case for every new
-  rule or reported false prompt.
+  rule or reported false prompt. A hook that exits non-zero fails the case as `crash(exit N)`, never as a pass.
 - Deny or ask: `check_target` returns a `Deny` reason for a denied target and a plain string to ask; `first()`
   picks a deny over an ask. Keep relative targets on deny, and expansions, globs and `~` on ask.
 - Backups of edited settings files sit next to them as `*.bak-<UTC stamp>`.
