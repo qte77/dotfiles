@@ -16,7 +16,12 @@ Owner policy (2026-11-22). Lives in the user-level Claude Code config (`~/.claud
 
 Relative targets are denied, not prompted: the hook does not guess the working directory. Claude sees the reason
 "use an absolute path for '<target>' (relative targets are denied)" and retries with an absolute path, which the rows
-above then judge. Exceptions: a relative tool-cache path (`rm -rf node_modules`) still passes, and a relative target
+above then judge. Exceptions: a relative tool-cache path (`rm -rf node_modules`) still passes when the directory it lands in is known
+and inside the roots or `/workspaces`. The directory is the session's, or the last `cd` with a literal target that
+exists. It is not known, and the cache target asks, when the input has no `cwd`, or when the command holds `pushd`,
+`popd`, `( ... )` or a `cd` that may not run (after `&&` or `||`), may run in a subshell (in a pipeline or before a
+single `&`), cannot be resolved, or is not its segment's first word (`then cd`, `{ cd`, `builtin cd`,
+`eval "cd ..."`). Any word `cd` counts, even in a quoted message, so such commands can ask needlessly. A relative target
 with `~`, `$VAR`, backticks or a glob still prompts. A relative target the parser cannot place also prompts
 instead of being denied: as the last word before a closing `)` (`(rm foo)`; `( rm foo )` and `(rm foo; ls)` are
 denied), after `env -u X` or `xargs`, an `rm` or `rmdir` after an `ln` or `cp -s` in the same command (an `mv` there is
@@ -40,8 +45,7 @@ that operand, so the operands after it are not examined; the whole command is de
 The parser marks quoted operators with the private-use characters U+E000 to U+E003, so a command that already
 contains one is not parsed: it is denied when it names `rm`, `rmdir` or `mv`, asks when it names only `mkdir`, and
 passes when it names none (`echo <U+E000>`). The name is matched with quotes and backslashes removed, so `r\m` and
-`m''v` count, but only when the command also holds an unsplit `rm`, `rmdir`, `mkdir` or `mv`: the hook runs only
-for commands whose raw text holds one of those words. A mere mention is enough: `git commit -m
+`m''v` count. A mere mention is enough: `git commit -m
 "rm old <U+E000>"` is denied too. These are private-use code points, so real commands should rarely hold them.
 
 ## How it is built
@@ -59,8 +63,8 @@ for commands whose raw text holds one of those words. A mere mention is enough: 
    crashes, all Bash is blocked (fail closed) until it is fixed.
 
 Not a security boundary: `find -delete`, `git clean`, `python3 -c`, redirects and `cp` still change files without
-these commands. A command name split by quoting or a backslash (`r\m -rf /workspaces/q`, `m''v a b`) is not seen
-either when no unsplit `rm`, `rmdir`, `mkdir` or `mv` is in the command: the hook stays silent and the normal
+these commands. A command name split by quoting or a backslash (`r\m -rf /workspaces/q`, `m''v a b`) is parsed as
+that command, also behind a wrapper (`timeout`, `env`, `xargs`, `sudo`) or a path (`/bin/r\m`), but a name built by expansion (`$'\x72m'`, `${X}m`) is not seen: the hook stays silent and the normal
 permission rules decide. Repos that track their own `.claude/settings.json` with `rm`/`mkdir` ask rules keep prompting.
 
 ## Changing it

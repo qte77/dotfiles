@@ -40,8 +40,8 @@ check pass "D=/tmp/claude-1000/p/s/scratchpad/proj; mkdir -p \$D; ls \$D"
 check pass "D=/home/vscode/cdpb/x && rm -rf \"\$D\"/old"
 check pass "B=/tmp/claude-1000/p/s; D=\$B/scratchpad/y; rm -rf \${D}"
 # --- regenerable caches, anywhere under /workspaces or scratch
-check pass "rm -rf tests/fixtures/__pycache__ && python3 -c 1"
-check pass "rm -rf .pytest_cache .ruff_cache .mypy_cache"
+check pass "rm -rf tests/fixtures/__pycache__ && python3 -c 1" /workspaces/qte77
+check pass "rm -rf .pytest_cache .ruff_cache .mypy_cache" /workspaces/qte77
 check pass "rm -rf /workspaces/qte77/x/node_modules"
 # --- globs inside a folder strictly below a scratch root (not the shared session tree)
 check pass "S=/tmp/claude-1000/-ws/4fca/scratchpad; rm \$S/*.md; ls \$S"
@@ -118,7 +118,46 @@ check deny "pushd /tmp/rmg-test; rm x" /workspaces/qte77
 check deny "rm -f ../x" /tmp/rmg-test/work
 check deny "cd; rm -f x" /tmp/rmg-test
 check deny "D=/tmp/rmg-test; cd \$D; rm -f work/a" /workspaces/qte77
+# --- a relative cache target is judged in the directory it lands in, and asks when that is not known
+check pass "rm -rf node_modules" /tmp/rmg-test
+check pass "cd /tmp/rmg-test && rm -rf node_modules" /workspaces/qte77
+check ask "rm -rf node_modules" /home/vscode
+check ask "cd /etc; rm -rf node_modules" /workspaces/qte77
+check ask "cd \$D; rm -rf node_modules" /workspaces/qte77
+check ask "pushd /etc; rm -rf node_modules" /workspaces/qte77
+check ask "popd; rm -rf __pycache__" /workspaces/qte77
+check ask "(rm -rf node_modules)" /workspaces/qte77
+check ask "( cd /tmp/rmg-test; rm -rf node_modules )" /workspaces/qte77
+check ask "cd /tmp/rmg-test | true; rm -rf node_modules" /etc
+check ask "true | cd /tmp/rmg-test; rm -rf node_modules" /etc
+check ask "cd /tmp/rmg-test & rm -rf node_modules" /etc
+check pass "cd /tmp/rmg-test && rm -rf node_modules || true" /etc
+check ask "false && cd /tmp/rmg-test; rm -rf node_modules" /etc
+check ask "builtin cd /tmp/rmg-test; rm -rf node_modules" /etc
+check ask "if true; then cd /etc; fi; rm -rf node_modules" /workspaces/qte77
+check ask "{ cd /etc; rm -rf node_modules; }" /workspaces/qte77
+check ask "rm -rf node_modules"
+ln -sfn /etc /tmp/rmg-test/link
+check ask "rm -rf link/node_modules" /tmp/rmg-test
+rm -f /tmp/rmg-test/link
 rmdir /tmp/rmg-test/work /tmp/rmg-test
+# --- a relative glob never passes, whatever the hook process cwd
+pushd /tmp >/dev/null || exit 1
+check ask "rm -rf ab*"
+check ask "rm -rf ab*" /tmp
+cd /home/vscode || exit 1
+check ask "rm -rf wt/ab*"
+popd >/dev/null || exit 1
+# --- a command name split by quoting or a backslash is still parsed as that command
+check ask 'r\m -rf /workspaces/q'
+check ask "m''v /workspaces/q /tmp/x/y"
+check ask 'timeout 30 r\m -rf /workspaces/q'
+check ask "r\\m -rf /workspaces/q 'unterminated"
+check deny 'r\m notes.md'
+check deny "r\"\"m -rf work"
+check pass 'r\m -rf /tmp/x/y'
+check deny $'r\\m -rf /workspaces/q \uE000'
+check deny $'m\'\'v /workspaces/q /tmp/x/y \uE000'
 # --- parser hardening (2026-11-22 security review findings)
 check deny 'rm -rf /tmp/x "#" /workspaces/q'
 check deny "rm -rf /tmp/x '#' /workspaces/q"
@@ -168,7 +207,7 @@ check deny "mv /tmp/a/b c"
 check deny "mv node_modules /tmp/x/nm"
 check deny "rm -rf ./build"
 check deny "rm -rf /workspaces/qte77/x; rm -f notes.md"
-check pass "rm -rf node_modules .ruff_cache"
+check pass "rm -rf node_modules .ruff_cache" /workspaces/qte77
 check pass "rm -rf /tmp/claude-1000/proj/sess/scratchpad/x /home/vscode/cdpb/y"
 check ask "rm -rf /workspaces/qte77/x"
 check ask "rm -rf ~/x"

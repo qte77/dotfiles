@@ -28,7 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `.github/dependabot.yml`: weekly Dependabot version updates for GitHub Actions (one grouped PR)
   with a 7-day cooldown. The `qte77/.github` `lint-md-links.yml` pin is listed in `cooldown.exclude`
   so a new qte77/.github Release does not hold that bump back
-- `.claude/hooks/rm-guard.py` (PreToolUse, Bash, fails closed): `rm`/`rmdir` run without a prompt only inside the scratch roots `/tmp`, `/home/vscode/wt` and `/home/vscode/cdpb`, `mkdir` also inside `/workspaces`, `rm -rf` of tool caches anywhere; everything else asks. Policy in `.claude/hooks/rm-guard.md`, regression matrix `bash .claude/hooks/rm-guard-test.sh`; matching allow rules and a `Bash(mv:*)` ask rule in `.claude/settings.json`.
+- `.claude/hooks/rm-guard.py` (PreToolUse, Bash, fails closed): `rm`/`rmdir` run without a prompt only inside the scratch roots `/tmp`, `/home/vscode/wt` and `/home/vscode/cdpb`, `mkdir` also inside `/workspaces`, `rm -rf` of tool caches inside those roots and `/workspaces`; everything else asks. Policy in `.claude/hooks/rm-guard.md`, regression matrix `bash .claude/hooks/rm-guard-test.sh`; matching allow rules and a `Bash(mv:*)` ask rule in `.claude/settings.json`.
 - CodeQL workflow (`.github/workflows/codeql.yaml`) scanning `python`, `actions` on every
   push, weekly and on demand; actions pinned to full commit SHAs.
 - `.github/workflows/lint-actions.yml`: adopt the shared `qte77/.github` reusable
@@ -166,3 +166,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Such operands are now denied: the check stops there and the whole command is denied. A command that already
   contains one of the parser's stand-in characters (U+E000 to U+E003) is denied when it names `rm`,
   `rmdir` or `mv`, and asks otherwise. Cases added to `rm-guard-test.sh`.
+- `.claude/hooks/rm-guard.py`: a relative tool-cache target (`rm -rf node_modules`) passed whatever directory it
+  landed in. It now passes only when that directory is known and inside the roots or `/workspaces`, after `realpath`.
+  It asks when the input has no `cwd`, or after `pushd`, `popd`, `( ... )`, or a `cd` that may not run, may run in a
+  subshell, cannot be resolved or is not its segment's first word (see `rm-guard.md`). A relative glob
+  (`rm -rf wt/ab*`) now always asks; before, it could pass depending on the hook's own working directory. A command
+  name split by quoting or a backslash (`r\m -rf /workspaces/q`, `m''v a b`, also behind `timeout` or `xargs`) passed
+  the hook unseen; it is now parsed and checked as `rm`, `rmdir`, `mkdir` or `mv`. Cases added to `rm-guard-test.sh`.
