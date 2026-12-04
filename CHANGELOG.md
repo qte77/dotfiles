@@ -183,8 +183,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `eval`, `source`, `.`, a nameref (`declare -n`) or an `IFS` write, which turn off variable tracking
     for the whole command.
 
-  Across 25,415 distinct past commands, 9 now ask that passed before: 8 define a function and run `rm`,
-  and 1 names its variable in a later `for` list. None got a weaker verdict.
+  A target that uses such an untracked name asks, `mkdir` included, so a value holding `..` cannot
+  pass on the `mkdir` literal-prefix rule (`D=../../etc; export D; mkdir -p /tmp/x/$D`). The review of
+  #54 found that the first version of this change passed those commands where main asked.
+
+  Replayed against main over 46,962 distinct past commands: 16 now ask that passed before, and none got
+  a weaker verdict in that corpus. A replay only covers commands that were run; hand-written probes
+  found the `mkdir` case above, which is now a test row.
 
 - `.claude/hooks/rm-guard.py`: a quoted `;`, `&&`, `|` or newline, a backslash-escaped `;`, `&` or
   `|`, or an empty operand (`""`), no longer ends the command for the parser. Before, a command such as
