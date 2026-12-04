@@ -14,9 +14,9 @@ SCRIPT = (
 OLD = time.time() - 48 * 3600  # older than the 24h active-session cutoff
 
 
-def run(tmp_path, *args):
+def run(tmp_path, *args, path=None):
     env = {
-        "PATH": os.environ["PATH"],
+        "PATH": f"{path}:{os.environ['PATH']}" if path else os.environ["PATH"],
         "HOME": str(tmp_path / "home"),
         "WORKSPACES": str(tmp_path / "ws"),
         "CLAUDE_CONFIG_DIR": str(tmp_path / "claude"),
@@ -139,3 +139,52 @@ def test_tier_1_keeps_an_old_claude_version_that_is_running(tmp_path):
     assert r.returncode == 0, r.stderr
     assert f"keep    {old}" in r.stdout
     assert f"would remove {stale}" in r.stdout
+
+
+def uv_python(tmp_path):
+    """A uv-managed interpreter under the sandbox HOME."""
+    interp = (
+        tmp_path / "home/.local/share/uv/python/cpython-3.12-linux/bin/python3.12"
+    )
+    interp.parent.mkdir(parents=True)
+    interp.write_text("")
+    return interp
+
+
+def venv(tmp_path, repo, interp, age):
+    v = tmp_path / "ws" / repo / ".venv"
+    (v / "bin").mkdir(parents=True)
+    (v / "bin" / "python").symlink_to(interp)
+    os.utime(v, (age, age))
+    return v
+
+
+def test_tier_4_keeps_uv_python_while_a_kept_venv_uses_it(tmp_path):
+    interp = uv_python(tmp_path)
+    v = venv(tmp_path, "busy", interp, time.time())
+    r = run(tmp_path, "--dry-run", "--no-sizes", "4")
+    assert r.returncode == 0, r.stderr
+    uvpy = tmp_path / "home/.local/share/uv/python"
+    assert f"keep    {uvpy}" in r.stdout
+    assert str(v) in r.stdout.split(f"keep    {uvpy}")[1].splitlines()[0]
+    assert f"would remove {uvpy}" not in r.stdout
+
+
+def test_tier_4_keeps_uv_python_while_a_uv_tool_uses_it(tmp_path):
+    interp = uv_python(tmp_path)
+    tool = tmp_path / "home/.local/share/uv/tools/sometool/bin"
+    tool.mkdir(parents=True)
+    (tool / "python").symlink_to(interp)
+    r = run(tmp_path, "--dry-run", "--no-sizes", "4")
+    assert r.returncode == 0, r.stderr
+    assert f"keep    {tmp_path / 'home/.local/share/uv/python'}" in r.stdout
+
+
+def test_tier_4_removes_uv_python_when_only_purged_venvs_use_it(tmp_path):
+    interp = uv_python(tmp_path)
+    v = venv(tmp_path, "idle", interp, OLD)
+    r = run(tmp_path, "--dry-run", "--no-sizes", "4")
+    assert r.returncode == 0, r.stderr
+    assert f"would remove {v}" in r.stdout
+    assert f"would remove {tmp_path / 'home/.local/share/uv/python'}" in r.stdout
+
