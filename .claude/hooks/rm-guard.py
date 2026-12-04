@@ -17,6 +17,7 @@ import os
 import re
 import shlex
 import sys
+import traceback
 
 # Policy (documented in rm-guard.md next to this file):
 # - SCRATCH roots: rm, rmdir, mkdir (and mv, still behind its ask rule) run without a prompt.
@@ -65,8 +66,16 @@ def inside_roots(path: str, roots: tuple[str, ...] = ROOTS) -> bool:
     return any(real.startswith(root + "/") for root in roots)
 
 
-HEREDOC = re.compile(r"(\S*)[ \t]*<<-?[ \t]*(['\"]?)(\w+)\2[^\n]*\n(.*?)\n[ \t]*\3[ \t]*(?=\n|$)", re.S)
+# A delimiter read here is a plain word, bare or in one pair of quotes, ending at a blank, an operator or the line end.
+HEREDOC_START = re.compile(r"<<(-?)[ \t]*(['\"]?)(\w+)\2(?=[ \t\n;&|<>)]|$)")
 SHELLS = {"bash", "sh", "zsh", "dash"}
+# Openers of quotes and expansions, longest first, with their closers and kinds. Only in "code" (the top level,
+# $( ), ( ) and backticks) does `<<` start a heredoc and a newline end the line its bodies follow.
+NESTED = (("$((", "))", "arith"), ("$(", ")", "code"), ("$[", "]", "arith"), ("${", "}", "param"),
+          ("((", "))", "arith"), ("(", ")", "code"), ("`", "`", "code"), ('"', '"', "quote"))
+TOP = ("", "code")
+# (index of the <<, body start, body end, end of the closing line, delimiter quoted)
+Heredoc = tuple[int, int, int, int, bool]
 
 
 def unquote(command: str) -> str:
@@ -88,48 +97,227 @@ def usable_dir(cwd: object) -> str | None:
     return cwd
 
 
-def strip_heredocs(command: str) -> str:
+Pending = tuple[int, str, bool, int, bool]  # (index of the <<, word, quoted, stack depth, <<- form)
+
+
+def read_bodies(command: str, start: int, pending: list[Pending], found: list[Heredoc]) -> int | None:
+    """Read the bodies of the heredocs opened on one line, from start; return the end of the last closing line, or
+    None when a closing line is missing.
+
+    Reason: bash ends a body only at a line that is the word alone (after leading tabs for <<-). A line that is the
+    word with other blanks around it raises ValueError: a reading that differs from bash could take real commands
+    for body text, so the caller asks.
+    """
+    end = start
+    for op, word, quoted, _, dash in pending:
+        line = start
+        while True:
+            newline = command.find("\n", line)
+            end = len(command) if newline < 0 else newline
+            text = command[line:end]
+            if (text.lstrip("\t") if dash else text) == word:
+                if not quoted and joined_close_differs(command[start:end], word, dash):
+                    raise ValueError("closing line moved by backslash-newline")
+                found.append((op, start, line, end, quoted))
+                start = end + 1
+                break
+            if text.strip(" \t") == word:
+                raise ValueError("closing line with blanks")
+            if newline < 0:
+                return None
+            line = newline + 1
+    return end
+
+
+def joined_close_differs(text: str, word: str, dash: bool) -> bool:
+    """Whether joining backslash-newline pairs, as bash does in an unquoted body, moves the closing line of text (a
+    body through its raw closing line): an earlier joined line is the word, or the last line no longer is.
+
+    Reason (#56 review 2): `E\\`, newline, `OF` closes the body in bash, so the lines after it run. Even runs of
+    backslashes are joined too, which can only add asks.
+    """
+    if "\\\n" not in text:
+        return False
+    lines = [t.lstrip("\t") if dash else t for t in text.replace("\\\n", "").split("\n")]
+    return lines[-1] != word or word in lines[:-1]
+
+
+def nested_step(command: str, i: int, stack: list[tuple[str, str]]) -> int:
+    """At i, pop the innermost quote or expansion when it closes there, or push one that opens there; return the
+    index after it (i + 1 when nothing opens or closes at i)."""
+    closer, kind = stack[-1] if stack else TOP
+    if closer and command.startswith(closer, i):
+        stack.pop()
+        return i + len(closer)
+    if kind == "param" and command[i] == "{":
+        stack.append(("}", "param"))
+        return i + 1
+    # Reason: `<<` in an array assignment `a=(...)` is a syntax error that skips only its own line; bash runs the next,
+    # so heredocs() asks for it.
+    if kind == "code" and i > 0 and command.startswith("=(", i - 1):
+        stack.append((")", "array"))
+        return i + 1
+    for opener, inner_closer, inner_kind in NESTED:
+        if not command.startswith(opener, i):
+            continue
+        # Reason: in double quotes and ${ } a ( is a plain character; in arithmetic it groups, still arithmetic.
+        if opener in ("(", "((") and kind in ("quote", "param"):
+            return i + 1
+        stack.append((inner_closer, "arith" if kind == "arith" and opener == "(" else inner_kind))
+        return i + len(opener)
+    return i + 1
+
+
+def heredocs(command: str) -> tuple[list[Heredoc], bool]:
+    """Each heredoc bash reads, in order, and whether every quote and expansion closes.
+
+    Reason (dotfiles#55): `<<` in a here-string (`<<<`), quotes, a comment, `$(( ))`, `$[ ]` or `${ }` starts no
+    body, and bash runs the lines after it. One pass with a stack of open quotes and expansions, so a long word
+    cannot make it slow. A body without its closing line ends the search: bash reads it to the end, so nothing after
+    it runs, and the rest is checked as commands. Where this scan and bash could disagree on where a body starts or
+    ends, real commands could be taken for body text, so the result is "not closed" and the caller asks: a quote or
+    expansion left open (bash reads a ' inside "${x:-...}" as a quote, shlex does not), `<<` in an array assignment,
+    a delimiter that is not a plain word, a closing line with extra blanks, a heredoc whose `$( )`, `( )` or
+    backticks close on its own line (bash ends it at a backtick, reads the next lines for `$( )`), a newline inside
+    a `$( )`, `( )` or backticks opened after the `<<` on its line, a `#` right after a `)`, or a comment in
+    backticks that holds a backtick.
+    """
+    found: list[Heredoc] = []
+    pending: list[Pending] = []
+    stack: list[tuple[str, str]] = []
+    i, n = 0, len(command)
+    while i < n:
+        kind, ch = (stack[-1] if stack else TOP)[1], command[i]
+        if ch == "\\":
+            i += 2
+            continue
+        code = kind == "code"
+        if code and ch == "\n" and pending:
+            # Reason: bash reads a `$( )` opened after the `<<` to its end before it starts the body.
+            if any(doc[3] < len(stack) for doc in pending):
+                return found, False
+            try:
+                end = read_bodies(command, i + 1, pending, found)
+            except ValueError:
+                return found, False
+            if end is None:
+                break
+            i, pending = end, []
+            continue
+        i = scan_step(command, i, kind, stack, pending)
+        if i < 0:
+            return found, False
+    return found, not stack
+
+
+def scan_step(command: str, i: int, kind: str, stack: list[tuple[str, str]], pending: list[Pending]) -> int:
+    """For heredocs(): step over the quote, comment, `<<` or expansion at i, adding a heredoc that opens there to
+    pending; return the index after it, or -1 where the scan and bash could disagree."""
+    ch, code = command[i], kind == "code"
+    if kind == "array" and command.startswith("<<", i):
+        return -1
+    if kind != "quote" and ch == "'":
+        # Reason: inside $'...' a backslash escapes a quote; inside '...' nothing does.
+        try:
+            return closing(command, i + 1, "'", escapes=command[i - 1:i] == "$") + 1
+        except ValueError:
+            return -1
+    if code and ch == "#" and (end := comment_end(command, i, stack)) is not None:
+        return end
+    if code and command.startswith("<<", i):
+        return open_heredoc(command, i, len(stack), pending)
+    after = nested_step(command, i, stack)
+    return -1 if any(doc[3] > len(stack) for doc in pending) else after
+
+
+def line_end(text: str, i: int) -> int:
+    """The index of the first newline at or after i, or the text's length."""
+    newline = text.find("\n", i)
+    return len(text) if newline < 0 else newline
+
+
+def word_start(text: str, i: int) -> bool | None:
+    """Whether a word starts at i, so a '#' there starts a comment: at the start of the text, or after a metacharacter
+    that no backslash escapes. None after a ')': it ends a word when it closes `( )`, not when it closes `$( )`.
+
+    Reason (#56 review): `$(true)#`, `\\ #` and `a\\<newline>#` are each one word in bash, not a comment.
+    """
+    if i == 0:
+        return True
+    j = i - 1
+    while j > 0 and text[j - 1] == "\\":
+        j -= 1
+    if (i - 1 - j) % 2 or text[i - 1] not in " \t\n;&|()<>":
+        return False
+    return None if text[i - 1] == ")" else True
+
+
+def comment_end(command: str, i: int, stack: list[tuple[str, str]]) -> int | None:
+    """For heredocs(): the end of the comment that starts at the '#' at i, None when it starts none, or -1 when the
+    scan cannot tell (see word_start) or the comment is in backticks and holds a backtick (bash ends the backtick
+    text there first)."""
+    start = word_start(command, i)
+    if start is False:
+        return None
+    end = line_end(command, i)
+    in_backticks = any(closer == "`" for closer, _ in stack)
+    return -1 if start is None or (in_backticks and "`" in command[i:end]) else end
+
+
+def open_heredoc(command: str, i: int, depth: int, pending: list[Pending]) -> int:
+    """At a `<<` in code, add the heredoc it opens to pending; return the index after its word, after a `<<<`, or -1
+    when the delimiter is not a plain word."""
+    if command.startswith("<<<", i):
+        return i + 3
+    # Reason (#56 review 2): in `a[1<<2 ]=x` the `<<` is in an array subscript, where bash starts no body.
+    word = command[max(command.rfind(c, 0, i) for c in " \t\n;&|()<>") + 1:i]
+    if word.rfind("[") > word.rfind("]") or not (match := HEREDOC_START.match(command, i)):
+        return -1
+    pending.append((i, match.group(3), bool(match.group(2)), depth, bool(match.group(1))))
+    return match.end()
+
+
+def strip_heredocs(command: str, docs: list[Heredoc]) -> str:
     """Drop heredoc bodies (data, often with stray quotes), except bodies fed to a shell, which are commands."""
-    def keep_or_drop(match: re.Match) -> str:
-        line_start = command.rfind("\n", 0, match.start()) + 1
-        line = command[line_start:match.start()] + match.group(1)
-        fed_to_shell = any(os.path.basename(w) in SHELLS for w in line.split())
-        head = match.group(0).split("\n", 1)[0]
-        return match.group(0) if fed_to_shell else head + "\n"
-    return HEREDOC.sub(keep_or_drop, command)
+    out, last = [], 0
+    for op, start, _, close_end, _ in docs:
+        line = command[command.rfind("\n", 0, op) + 1:op]
+        if not any(os.path.basename(w) in SHELLS for w in line.split()):
+            out.append(command[last:start])
+            last = close_end
+    return "".join(out) + command[last:]
 
 
-def strip_comments(command: str) -> str:
-    """Drop shell comments: an unquoted '#' at the start of a word up to the newline (bash semantics).
+def strip_comments(command: str) -> tuple[str, bool]:
+    """Drop shell comments: an unquoted '#' at the start of a word up to the newline (bash semantics). Also return
+    whether a comment's extent could differ from bash's, so the caller asks.
 
     Reason: shlex cannot tell a quoted "#" operand from a comment, and a quoted '#' must stay an operand.
+    Reason (#56 review 2): keeping unsure comment text let a quote in it hide later commands. An unsure comment is
+    dropped all the same, and the command asks: after a ')' (see word_start), with a backtick in the comment (bash
+    may end backtick text there first), and after a `$( )` or backticks opened inside double quotes (bash reads
+    quotes and comments afresh in there, this pass does not).
     """
-    out, quote, i, n = [], "", 0, len(command)
+    out, quote, unsure, i, n = [], "", False, 0, len(command)
+    nested = False  # a `$(` or backtick was seen inside double quotes
     while i < n:
         ch = command[i]
-        if quote:
-            if ch == "\\" and quote == '"' and i + 1 < n:
-                out.append(command[i:i + 2])
-                i += 2
-                continue
-            out.append(ch)
-            if ch == quote:
-                quote = ""
-        elif ch == "\\" and i + 1 < n:
+        if ch == "\\" and quote != "'" and i + 1 < n:
             out.append(command[i:i + 2])
             i += 2
             continue
-        elif ch in "'\"":
-            quote = ch
-            out.append(ch)
-        elif ch == "#" and (i == 0 or command[i - 1] in " \t\n;&|()"):
-            while i < n and command[i] != "\n":
-                i += 1
-            continue
-        else:
-            out.append(ch)
+        if ch == "#" and (nested or not quote) and (start := word_start(command, i)) is not False:
+            end = line_end(command, i)
+            unsure = unsure or nested or start is None or "`" in command[i:end]
+            if not quote:
+                i = end
+                continue
+        nested = nested or (quote == '"' and (ch == "`" or command.startswith("$(", i)))
+        if ch in "'\"" and quote in ("", ch):
+            quote = "" if quote else ch
+        out.append(ch)
         i += 1
-    return "".join(out)
+    return "".join(out), unsure
 
 
 # Reason: shlex returns a quoted ";" or "&&" (and an escaped \;) as the same text as a real operator. Operator
@@ -162,10 +350,11 @@ def protect_operators(command: str) -> str:
     return "".join(out)
 
 
-def segments(command: str) -> list[list[str]] | None:
-    """Split into command word lists on unquoted shell operators; None when unparseable.
+def segments(command: str) -> tuple[list[list[str]], list[str]] | None:
+    """Split into command word lists on unquoted shell operators, with the operator run after each list (a run like
+    ";\\n" or "&&\\n" stays together; "" after the last); None when unparseable.
 
-    The caller must reject input that already holds a stand-in (main() does), or it is read as an operator.
+    The caller must reject input that already holds a stand-in (analyze() does), or it is read as an operator.
     """
     assert not any(c in RESTORE for c in command), "stand-in in input: the caller must reject it first"
     lexer = shlex.shlex(protect_operators(command), posix=True, punctuation_chars=";&|\n")
@@ -176,14 +365,67 @@ def segments(command: str) -> list[list[str]] | None:
         tokens = list(lexer)
     except ValueError:
         return None
-    out: list[list[str]] = [[]]
+    parsed: list[list[str]] = []
+    ops: list[str] = []
+    words: list[str] = []
     for token in tokens:
         # Reason: an empty token ("" or '') is an operand; set("") <= anything would make it a separator.
         if token in OPERATORS or token and set(token) <= set(";&|\n"):
-            out.append([])
+            if words:
+                parsed.append(words)
+                ops.append("")
+                words = []
+            if ops:
+                ops[-1] += token
         else:
-            out[-1].append("".join(RESTORE.get(c, c) for c in token))
-    return [words for words in out if words]
+            words.append("".join(RESTORE.get(c, c) for c in token))
+    if words:
+        parsed.append(words)
+        ops.append("")
+    return parsed, ops
+
+
+def operator_kind(run: str) -> str:
+    """sep (; or a newline), bg (&), andor (&& or ||), pipe (| or |&), or other (;; and anything unusual)."""
+    run = run.replace("\n", "")
+    return {"": "sep", ";": "sep", "&": "bg", "&&": "andor", "||": "andor", "|": "pipe", "|&": "pipe"}.get(run, "other")
+
+
+# A leading word that opens a compound command, whose body may run zero, one or many times, or in a subshell.
+OPENERS = {"if", "then", "else", "elif", "while", "until", "do", "for", "select", "case", "coproc", "function", "{"}
+
+
+def assignment_scopes(parsed: list[list[str]], ops: list[str]) -> list[int]:
+    """For each segment, the index of the first later segment that may run without it having run in this shell:
+    len(parsed) when it surely runs, k + 1 when it may not run at all.
+
+    Reason (dotfiles#55): `false && D=x; rm $D`, `D=x &`, `D=x | ...` and an assignment in a loop, conditional,
+    group or subshell body may not run, or not in this shell, so its value cannot be trusted. A segment counts when
+    it starts a list (after ; & or a newline), is not piped, its and-or list does not end in & or an unusual
+    operator, and no compound command opened at or before it (the rest of the command is not trusted after one).
+    Behind `&&` (`cd /x && D=/tmp/y && rm $D`) it counts only for the segments joined to it by `&&`: they run only
+    if it ran.
+    """
+    kinds = [operator_kind(run) for run in ops]
+    joined = [run.replace("\n", "") == "&&" for run in ops]
+    out, opened = [], False
+    for k, words in enumerate(parsed):
+        opened = opened or words[0] in OPENERS or any(w.startswith("(") for w in words)
+        end = k
+        while kinds[end] in ("andor", "pipe") and end + 1 < len(kinds):
+            end += 1
+        if opened or kinds[k] in ("pipe", "other") or kinds[end] != "sep":
+            out.append(k + 1)
+        elif k == 0 or kinds[k - 1] in ("sep", "bg"):
+            out.append(len(parsed))
+        elif joined[k - 1]:
+            scope = k
+            while joined[scope]:
+                scope += 1
+            out.append(scope + 1)
+        else:
+            out.append(k + 1)
+    return out
 
 
 def closing(text: str, i: int, char: str, escapes: bool) -> int:
@@ -273,6 +515,26 @@ def plain_assignment(words: list[str]) -> bool:
     return bool(words) and all(ASSIGN.match(w) for w in words)
 
 
+# Builtins whose operands name variables to set.
+SETTERS = {"export", "declare", "typeset", "local", "readonly", "read", "mapfile", "readarray", "getopts", "unset"}
+
+
+def indirect_write(cmd: str, operands: list[str]) -> bool:
+    """True when a variable-setting builtin gets a name built from an expansion (`printf -v $Y`, `read $Y`,
+    `export $Y=...`), which can be any name.
+
+    Reason (dotfiles#55): the name is known only when the command runs, so no name can be trusted.
+    """
+    if cmd == "printf":
+        names = [b for a, b in itertools.pairwise(operands) if a == "-v"]
+        names += [w[2:] for w in operands if w.startswith("-v") and len(w) > 2]
+    elif cmd in SETTERS:
+        names = [w.split("=", 1)[0] for w in operands]
+    else:
+        return False
+    return any(c in name for name in names for c in "$`")
+
+
 def unknown_names(parsed: list[list[str]], command: str) -> set[str] | None:
     """Names set by a plain assignment that something else in the command may also change; None when no name can be
     trusted at all.
@@ -293,7 +555,7 @@ def unknown_names(parsed: list[list[str]], command: str) -> set[str] | None:
             continue
         cmd, operands, _, _ = command_word(words)
         if cmd in ("eval", "source", ".") or (cmd in ("declare", "typeset", "local") and any(
-                re.match(r"^-[a-zA-Z]*n", w) for w in operands)):
+                re.match(r"^-[a-zA-Z]*n", w) for w in operands)) or indirect_write(cmd, operands):
             return None
         loop = loop or words[0].lstrip("({") in LOOPS
         tokens += [t.lstrip("({") for w in words for t in w.split()]
@@ -304,11 +566,12 @@ def unknown_names(parsed: list[list[str]], command: str) -> set[str] | None:
             or any(t == name or t.startswith((name + "=", name + "+=", name + "[")) for t in tokens)}
 
 
-def record_assignments(words: list[str], env: dict[str, str], unknown: set[str] | None) -> bool:
+def record_assignments(words: list[str], env: dict[str, str], unknown: set[str] | None, trusted: bool) -> bool:
     """For a segment made only of NAME=value words, remember literal values; return True if it was such a segment.
 
-    A name in unknown (or every name, when unknown is None) is forgotten instead, and so is a value with whitespace,
-    which an unquoted $NAME splits into several targets, or with an expansion or a glob, which is not resolved here.
+    A name in unknown (or every name, when unknown is None, or the segment may not run: not trusted) is forgotten
+    instead, and so is a value with whitespace, which an unquoted $NAME splits into several targets, or with an
+    expansion or a glob, which is not resolved here.
     """
     if not plain_assignment(words):
         return False
@@ -317,7 +580,7 @@ def record_assignments(words: list[str], env: dict[str, str], unknown: set[str] 
         value = expand(value, env)
         # Reason (review of dotfiles#54): a forgotten name is replaced by a marker, not left as $NAME, so that a
         # literal mkdir prefix ("mkdir -p /tmp/x/$D" with D=../../etc) cannot pass on a value that may hold '..'.
-        if unknown is None or name in unknown or re.search(r"\s", value) or UNSAFE.search(value):
+        if not trusted or unknown is None or name in unknown or re.search(r"\s", value) or UNSAFE.search(value):
             env[name] = FORGOTTEN
         else:
             env[name] = value
@@ -478,7 +741,8 @@ def outside_target(words: list[str], env: dict[str, str] | None = None, cwd: str
             return f"command word '{cmd}' may run {cmd.replace('$', '')}"
         # Reason: wrapper options that take a value ("timeout -s KILL rm", "env -u X rm") shift the command word;
         # if a guarded name still follows a wrapper, the parse is not certain, so ask.
-        if saw_wrapper and any(os.path.basename(w) in COMMANDS for w in words):
+        # Reason (dotfiles#55): `coproc NAME (rm ...)` puts the guarded name after a ( in the same word.
+        if saw_wrapper and any(os.path.basename(w.lstrip("({")) in COMMANDS for w in words):
             return "a wrapper with options precedes a guarded command and could not be parsed with certainty"
         return None
     if via_xargs:
@@ -571,10 +835,12 @@ def untracked_directory(parsed: list[list[str]], command: str) -> bool:
                 or any(w != "cd" and w.replace("$", "") == "cd" for w in (ws[0].lstrip("({") for ws in parsed)))
 
 
-def segment_reasons(parsed: list[list[str]], command: str, cwd: str | None) -> list[str]:
+def segment_reasons(parsed: list[list[str]], ops: list[str], command: str, cwd: str | None) -> list[str]:
     """Walk the segments in order, tracking literal assignments, cd and symlink creation; collect ask reasons."""
     env: dict[str, str] = {}
     unknown = unknown_names(parsed, command)
+    scopes = assignment_scopes(parsed, ops)
+    expiry: dict[str, int] = {}  # name -> index of the first segment where its recorded value no longer holds
     reasons = []
     # Reason (dotfiles#51): a function body runs later, with values and a directory not tracked here, and a case arm
     # runs by pattern with its command after the pattern word; from either on, every guarded command asks.
@@ -583,9 +849,17 @@ def segment_reasons(parsed: list[list[str]], command: str, cwd: str | None) -> l
     symlinked = False
     if untracked:
         cwd = None
-    for words in parsed:
+    for k, words in enumerate(parsed):
+        for name in [name for name, until in expiry.items() if until <= k]:
+            env[name] = FORGOTTEN
+            del expiry[name]
         # Reason: "D=/tmp/x; mkdir -p $D" is a common agent idiom; literal assignments are resolved, not guessed.
-        if record_assignments(words, env, unknown):
+        if record_assignments(words, env, unknown, scopes[k] > k + 1):
+            for word in words:
+                name = ASSIGN.match(word).group(1)
+                expiry.pop(name, None)
+                if scopes[k] < len(parsed):
+                    expiry[name] = scopes[k]
             continue
         if (deferred := deferred or deferral(words)) == FUNCTION_DEFINED:
             untracked, cwd = True, None
@@ -617,10 +891,11 @@ def analyze(command: str, cwd: str | None, depth: int = 0) -> list[str]:
         return ["command substitutions are nested too deeply to check"]
     # Reason: an unquoted heredoc delimiter (<<EOF) leaves $( ) and backticks in the body active; the body is data
     # otherwise, so only its substitutions are checked.
-    active_bodies = [m.group(4) for m in HEREDOC.finditer(command) if not m.group(2)]
-    command = strip_heredocs(command)
+    docs, closed = heredocs(command)
+    active_bodies = [command[start:end] for _, start, end, _, quoted in docs if not quoted]
+    command = strip_heredocs(command, docs)
     # Reason: bash joins backslash-newline continuations before splitting words; do the same.
-    command = strip_comments(command.replace("\\\n", ""))
+    command, comment_unsure = strip_comments(command.replace("\\\n", ""))
     # Reason: shlex splits "2>&1" on '&' into a fake operator and operand; fd duplications and /dev/null
     # redirects never name a target, so remove them before lexing.
     command = FD_REDIRECT.sub(" ", command)
@@ -629,12 +904,15 @@ def analyze(command: str, cwd: str | None, depth: int = 0) -> list[str]:
         # split at all: a guarded name anywhere in it denies (rm, rmdir, mv) or asks (mkdir).
         reason = "command contains a reserved character (U+E000 to U+E003); remove it"
         return [Deny(reason) if re.search(r"\b(rm|rmdir|mv)\b", unquote(command)) else reason]
-    if (parsed := segments(command)) is None:
+    if (split := segments(command)) is None:
         # Reason: a guarded name can hide behind any prefix (`timeout 30`, `if true; then`, `{`) in text shlex
         # cannot split, so an unparseable command that names one always asks.
         reasons = ["command could not be parsed"]
     else:
-        reasons = segment_reasons(parsed, command, cwd)
+        reasons = segment_reasons(*split, command, cwd)
+    if not closed or comment_unsure:
+        reasons.append("a quote, expansion, comment or heredoc could not be read as bash reads it; the command was not "
+                       "checked")
     for text, literal in [(command, False), *((body, True) for body in active_bodies)]:
         reasons += substitution_reasons(text, literal, depth)
     return reasons
@@ -654,16 +932,28 @@ def substitution_reasons(text: str, literal: bool, depth: int) -> list[str]:
     return reasons
 
 
+def decide(reason: str) -> None:
+    print(json.dumps({"hookSpecificOutput": {
+        "hookEventName": "PreToolUse",
+        "permissionDecision": "deny" if isinstance(reason, Deny) else "ask",
+        "permissionDecisionReason": f"rm-guard: {reason}",
+    }}))
+
+
 def main() -> None:
-    data = json.load(sys.stdin)
-    command = (data.get("tool_input") or {}).get("command", "")
-    reason = first(analyze(command, usable_dir(data.get("cwd"))))
+    # Reason (dotfiles#55): an exception would exit 1, which Claude Code treats as a non-blocking error unless the
+    # hook entry sets "onFailure": "block". Asking here keeps the hook fail-closed without that setting.
+    try:
+        data = json.load(sys.stdin)
+        command = data.get("tool_input", {}).get("command", "")
+        if not isinstance(command, str):
+            raise TypeError("tool_input.command is not a string")
+        reason = first(analyze(command, usable_dir(data.get("cwd"))))
+    except Exception as error:
+        traceback.print_exc()
+        reason = f"internal error ({type(error).__name__}); the command was not checked"
     if reason:
-        print(json.dumps({"hookSpecificOutput": {
-            "hookEventName": "PreToolUse",
-            "permissionDecision": "deny" if isinstance(reason, Deny) else "ask",
-            "permissionDecisionReason": f"rm-guard: {reason}",
-        }}))
+        decide(reason)
 
 
 if __name__ == "__main__":
