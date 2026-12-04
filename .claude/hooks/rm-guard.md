@@ -98,6 +98,10 @@ Hidden commands and changed variables (2026-12-03, dotfiles#51):
   - A value with whitespace is not used, since an unquoted `$NAME` splits it.
   - `eval`, `source`, `.`, a nameref (`declare -n`) or any `IFS` write turns off variable tracking for
     the whole command.
+  - A target that uses an untrusted name asks for every command, `mkdir` included: its value may hold
+    `..`, so the literal-prefix rule for `mkdir` does not apply (`D=../../etc; export D;
+    mkdir -p /tmp/x/$D` asks). A name the command never assigns, such as a loop variable, still follows
+    that rule.
   - This errs towards asking, e.g. `d=...; for w in a b c d` asks for a later `$d`.
   - Arithmetic writes such as `((D++))` are not tracked as writes.
 

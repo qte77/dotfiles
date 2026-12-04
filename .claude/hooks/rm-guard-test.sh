@@ -358,6 +358,14 @@ check ask "D=/tmp/x/a; for i in 1 2; do rm -rf \$D; D=/workspaces/q; done" /tmp
 check ask "D=/tmp/x:/workspaces/q; IFS=:; rm -rf \$D" /tmp
 check ask "D=/tmp/x; declare -n R=D; R=/workspaces/q; rm -rf \$D/a" /tmp
 check ask "D=/tmp/x; . ./env.sh; rm -rf \$D/a" /tmp
+# a forgotten name never passes on a literal mkdir prefix: its value may hold '..' (review of dotfiles#54, finding 1)
+check ask "D=../../etc; export D; mkdir -p /tmp/x/\$D" /tmp
+check ask "D=../../etc; echo D; mkdir -p /tmp/x/\$D" /tmp
+check ask "D=../../etc; eval :; mkdir -p /tmp/x/\$D" /tmp
+check ask "D='../../etc y'; mkdir -p /tmp/x/\$D" /tmp
+check ask "D=../.ssh; export D; mkdir -p /home/vscode/wt/\$D/x" /tmp
+check ask "D=../../etc; export D; E=\$D/x; mkdir -p /tmp/x/\$E" /tmp
+check ask "D=../../etc; mkdir -p /tmp/x/\$D" /tmp
 # exec and coproc run the command after them
 check ask "exec rm -rf /workspaces/q" /tmp
 check ask "exec -a x rm -rf /workspaces/q" /tmp

@@ -259,6 +259,8 @@ def substitutions(text: str, literal: bool = False) -> list[str] | None:
 
 VAR_REF = re.compile(r"\$(?:\{(\w+)\}|(\w+))")
 ASSIGN = re.compile(r"^([A-Za-z_]\w*)=(.*)$", re.S)
+# Stands in for the value of a name this command may change before it is used; bash values cannot hold NUL.
+FORGOTTEN = "\x00"
 
 
 def expand(target: str, env: dict[str, str]) -> str:
@@ -313,7 +315,11 @@ def record_assignments(words: list[str], env: dict[str, str], unknown: set[str] 
     for word in words:
         name, value = ASSIGN.match(word).groups()
         value = expand(value, env)
-        if unknown is None or name in unknown or UNSAFE.search(value) or re.search(r"\s", value):
+        # Reason (review of dotfiles#54): a forgotten name is replaced by a marker, not left as $NAME, so that a
+        # literal mkdir prefix ("mkdir -p /tmp/x/$D" with D=../../etc) cannot pass on a value that may hold '..'.
+        if unknown is None or name in unknown or re.search(r"\s", value):
+            env[name] = FORGOTTEN
+        elif UNSAFE.search(value):
             env.pop(name, None)
         else:
             env[name] = value
@@ -449,6 +455,8 @@ def check_plain(cmd: str, target: str) -> str | None:
 
 def check_target(cmd: str, target: str, cwd: str | None) -> str | None:
     """Route one target to the rule for its kind."""
+    if FORGOTTEN in target:
+        return f"{cmd} target uses a variable whose value this command may change before it runs"
     if cmd == "mkdir":
         return check_mkdir(target)
     cache = cmd in ("rm", "rmdir") and os.path.basename(target.rstrip("/")) in CACHE_NAMES
