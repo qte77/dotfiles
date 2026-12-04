@@ -308,7 +308,7 @@ def record_assignments(words: list[str], env: dict[str, str], unknown: set[str] 
     """For a segment made only of NAME=value words, remember literal values; return True if it was such a segment.
 
     A name in unknown (or every name, when unknown is None) is forgotten instead, and so is a value with whitespace,
-    which an unquoted $NAME splits into several targets.
+    which an unquoted $NAME splits into several targets, or with an expansion or a glob, which is not resolved here.
     """
     if not plain_assignment(words):
         return False
@@ -317,10 +317,8 @@ def record_assignments(words: list[str], env: dict[str, str], unknown: set[str] 
         value = expand(value, env)
         # Reason (review of dotfiles#54): a forgotten name is replaced by a marker, not left as $NAME, so that a
         # literal mkdir prefix ("mkdir -p /tmp/x/$D" with D=../../etc) cannot pass on a value that may hold '..'.
-        if unknown is None or name in unknown or re.search(r"\s", value):
+        if unknown is None or name in unknown or re.search(r"\s", value) or UNSAFE.search(value):
             env[name] = FORGOTTEN
-        elif UNSAFE.search(value):
-            env.pop(name, None)
         else:
             env[name] = value
     return True

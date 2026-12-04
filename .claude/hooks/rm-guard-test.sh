@@ -366,6 +366,8 @@ check ask "D='../../etc y'; mkdir -p /tmp/x/\$D" /tmp
 check ask "D=../.ssh; export D; mkdir -p /home/vscode/wt/\$D/x" /tmp
 check ask "D=../../etc; export D; E=\$D/x; mkdir -p /tmp/x/\$E" /tmp
 check ask "D=../../etc; mkdir -p /tmp/x/\$D" /tmp
+check ask "D='../../etc\$'; mkdir -p /tmp/x/\$D" /tmp
+check ask "D='../../e*'; mkdir -p /tmp/x/\$D" /tmp
 # exec and coproc run the command after them
 check ask "exec rm -rf /workspaces/q" /tmp
 check ask "exec -a x rm -rf /workspaces/q" /tmp
