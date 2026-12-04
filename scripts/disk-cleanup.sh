@@ -35,7 +35,8 @@
 #        are gone for good)
 #   3    node_modules, .next/.turbo, Rust target, Python caches, and leftover
 #        Claude agent worktrees with nothing uncommitted (rebuild needed)
-#   4    every .venv plus uv interpreters (needs `uv sync` per project)
+#   4    every .venv plus uv interpreters (needs `uv sync` per project);
+#        the interpreters stay while a kept venv, uv tool or process uses them
 #   all  2 3 4
 #   Repos in use (live process, or changed within ACTIVE_AGE_H) are skipped.
 #
@@ -620,7 +621,11 @@ scan_artifacts() {
   log "scan complete, ${#ARTIFACTS[@]} artifact directories"
 }
 
-# $1 = venv | other: purge the scanned artifacts of that kind
+# $1 = venv | other: purge the scanned artifacts of that kind.
+# Records the venvs it keeps in KEPT_VENVS and counts pnpm-linked node_modules
+# it removes in PNPM_REMOVED.
+KEPT_VENVS=()
+PNPM_REMOVED=0
 purge_artifacts() {
   local dir kind
   local -A kept=()
@@ -629,6 +634,7 @@ purge_artifacts() {
     [[ "$(basename -- "$dir")" == .venv ]] && kind=venv
     [[ "$kind" == "$1" ]] || continue
     if in_use "$dir"; then
+      [[ "$kind" == venv ]] && KEPT_VENVS+=( "$dir" )
       if [[ -z "$IN_USE_ROOT" ]]; then
         printf '  keep    %-54s (changed < %sh ago)\n' "$dir" "$ACTIVE_AGE_H"
       elif [[ -z "${kept[$IN_USE_ROOT]:-}" ]]; then
@@ -637,9 +643,44 @@ purge_artifacts() {
       fi
       continue
     fi
+    is_pnpm_linked "$dir" && PNPM_REMOVED=$(( PNPM_REMOVED + 1 ))
     purge_path "$dir"
   done
   return 0
+}
+
+# pnpm writes .modules.yaml (and, in its default layout, .pnpm/) into every
+# node_modules it installs. Their files are hardlinks into the pnpm store, so
+# deleting the dir frees nothing until `pnpm store prune` drops the packages.
+is_pnpm_linked() {
+  [[ "$(basename -- "$1")" == node_modules ]] \
+    && [[ -e "$1/.modules.yaml" || -d "$1/.pnpm" ]]
+}
+
+# Print what still resolves into the uv interpreter dir $1, and fail if
+# nothing does. Checked: the venvs Tier 4 keeps, .venv dirs of agent worktrees
+# 1-3 levels deep (the scan skips them), uv tools, links in ~/.local/bin (a
+# python3.X installed with `uv python install --default`), and running
+# processes. Not checked: venvs elsewhere in HOME or outside the scanned tree.
+uv_python_user() {
+  local uvpy p t
+  uvpy=$(readlink -f -- "$1" 2>/dev/null) || return 1
+  local -a cands=()
+  for p in ${KEPT_VENVS[@]+"${KEPT_VENVS[@]}"}; do cands+=( "$p/bin/python" ); done
+  for p in "$WORKSPACES"/{,*/,*/*/}.claude/worktrees/*/.venv \
+           "${HOME_DIR}"/.local/share/uv/tools/*; do
+    cands+=( "$p/bin/python" )
+  done
+  for p in "${HOME_DIR}"/.local/bin/*; do cands+=( "$p" ); done
+  for p in "${cands[@]}"; do
+    t=$(readlink -f -- "$p" 2>/dev/null) || continue
+    [[ "$t" == "$uvpy"/* ]] && { printf '%s' "${p%/bin/python}"; return 0; }
+  done
+  for p in /proc/[0-9]*/exe; do
+    t=$(readlink -- "$p" 2>/dev/null) || continue
+    [[ "$t" == "$uvpy"/* ]] && { printf 'running pid %s' "$(basename -- "$(dirname -- "$p")")"; return 0; }
+  done
+  return 1
 }
 
 # ---- leftover agent worktrees ----------------------------------------------
@@ -1118,6 +1159,16 @@ purge)
     log 'Tier 3: build artifacts except venvs (rebuild needed)'
     scan_artifacts
     purge_artifacts other
+    if (( PNPM_REMOVED )); then
+      log "${PNPM_REMOVED} pnpm-linked node_modules: their space frees only when pnpm store prune drops the packages"
+      if pnpm_busy; then
+        printf '  keep    %-54s (pnpm running)\n' "pnpm store"
+      elif (( DEFER )); then
+        log '  deletes are deferred: run pnpm store prune once they finish'
+      else
+        purge_cmd "pnpm store" "" pnpm store prune
+      fi
+    fi
     log 'Tier 3: leftover agent worktrees'
     for r in ${grepos[@]+"${grepos[@]}"}; do purge_agent_worktrees "$r"; done
     log 'Tier 3 done'
@@ -1130,8 +1181,14 @@ purge)
     purge_artifacts venv
     # uv-managed interpreters: the venvs above symlink into these. Only python/
     # goes: the rest of the uv dir holds stored credentials and installed tools,
-    # which no `uv sync` brings back.
-    purge_path "${HOME_DIR}/.local/share/uv/python"
+    # which no `uv sync` brings back. It stays while anything left still
+    # resolves into it, or the kept venvs and tools would break.
+    uvpy="${HOME_DIR}/.local/share/uv/python"
+    if user=$(uv_python_user "$uvpy"); then
+      printf '  keep    %-54s (used by %s)\n' "$uvpy" "$user"
+    else
+      purge_path "$uvpy"
+    fi
     log 'Tier 4 done'
     printf '\n'
   fi
