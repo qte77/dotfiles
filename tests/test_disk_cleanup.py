@@ -188,3 +188,41 @@ def test_tier_4_removes_uv_python_when_only_purged_venvs_use_it(tmp_path):
     assert f"would remove {v}" in r.stdout
     assert f"would remove {tmp_path / 'home/.local/share/uv/python'}" in r.stdout
 
+
+def stub_tools(tmp_path):
+    """Stub uv, npm and pnpm that only log their arguments, so no real cache is touched."""
+    bindir = tmp_path / "stubs"
+    bindir.mkdir()
+    log = tmp_path / "calls.log"
+    for tool in ("uv", "npm", "pnpm"):
+        f = bindir / tool
+        f.write_text(f'#!/bin/sh\necho "{tool} $*" >> {log}\n')
+        f.chmod(0o755)
+    return bindir, log
+
+
+def test_tier_3_prunes_the_pnpm_store_after_removing_pnpm_node_modules(tmp_path):
+    bindir, log = stub_tools(tmp_path)
+    nm = tmp_path / "ws/app/node_modules"
+    (nm / ".pnpm").mkdir(parents=True)
+    (nm / ".modules.yaml").write_text("layoutVersion: 5\n")
+    os.utime(nm, (OLD, OLD))
+    r = run(tmp_path, "--no-sizes", "3", path=bindir)
+    assert r.returncode == 0, r.stderr
+    assert not nm.exists()
+    out = r.stdout
+    t3 = out[out.index("Tier 3"):]
+    assert "pnpm store prune" in t3
+    assert log.read_text().count("pnpm store prune") == 2  # Tier 1, then after Tier 3
+
+
+def test_tier_3_dry_run_says_pnpm_node_modules_free_space_only_after_prune(tmp_path):
+    bindir, log = stub_tools(tmp_path)
+    nm = tmp_path / "ws/app/node_modules"
+    (nm / ".pnpm").mkdir(parents=True)
+    os.utime(nm, (OLD, OLD))
+    r = run(tmp_path, "--dry-run", "--no-sizes", "3", path=bindir)
+    assert r.returncode == 0, r.stderr
+    assert nm.exists()
+    assert "1 pnpm-linked node_modules" in r.stdout
+    assert not log.exists()

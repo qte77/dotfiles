@@ -115,6 +115,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   left after the run still resolves into it: a venv Tier 4 keeps, an agent worktree's `.venv`
   (1-3 levels deep), a uv tool, a link in `~/.local/bin`, or a running process. Venvs elsewhere
   in HOME or outside the scanned tree are not checked
+- `scripts/disk-cleanup.sh` Tier 3 reports how many pnpm-linked `node_modules` it removes, then
+  runs `pnpm store prune`: their files are hardlinks into the store, so deleting them freed
+  nothing on its own. Skipped while pnpm runs; with `--defer` it says to prune once the deletes
+  finish
 - `.claude/hooks/rm-guard-test.sh` (review of #52, tracked in #51): run by a relative path, the cases after a `pushd`
   or `cd` ran a different hook or crashed; the hook path is now absolute. Two runs at once removed each other's
   fixture; each run now uses its own `mktemp -d /tmp/rmg-test.XXXXXX`. A crash now prints the hook's last stderr

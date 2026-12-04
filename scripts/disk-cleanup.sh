@@ -622,8 +622,10 @@ scan_artifacts() {
 }
 
 # $1 = venv | other: purge the scanned artifacts of that kind.
-# Records the venvs it keeps in KEPT_VENVS.
+# Records the venvs it keeps in KEPT_VENVS and counts pnpm-linked node_modules
+# it removes in PNPM_REMOVED.
 KEPT_VENVS=()
+PNPM_REMOVED=0
 purge_artifacts() {
   local dir kind
   local -A kept=()
@@ -641,9 +643,18 @@ purge_artifacts() {
       fi
       continue
     fi
+    is_pnpm_linked "$dir" && PNPM_REMOVED=$(( PNPM_REMOVED + 1 ))
     purge_path "$dir"
   done
   return 0
+}
+
+# pnpm writes .modules.yaml (and, in its default layout, .pnpm/) into every
+# node_modules it installs. Their files are hardlinks into the pnpm store, so
+# deleting the dir frees nothing until `pnpm store prune` drops the packages.
+is_pnpm_linked() {
+  [[ "$(basename -- "$1")" == node_modules ]] \
+    && [[ -e "$1/.modules.yaml" || -d "$1/.pnpm" ]]
 }
 
 # Print what still resolves into the uv interpreter dir $1, and fail if
@@ -1148,6 +1159,16 @@ purge)
     log 'Tier 3: build artifacts except venvs (rebuild needed)'
     scan_artifacts
     purge_artifacts other
+    if (( PNPM_REMOVED )); then
+      log "${PNPM_REMOVED} pnpm-linked node_modules: their space frees only when pnpm store prune drops the packages"
+      if pnpm_busy; then
+        printf '  keep    %-54s (pnpm running)\n' "pnpm store"
+      elif (( DEFER )); then
+        log '  deletes are deferred: run pnpm store prune once they finish'
+      else
+        purge_cmd "pnpm store" "" pnpm store prune
+      fi
+    fi
     log 'Tier 3: leftover agent worktrees'
     for r in ${grepos[@]+"${grepos[@]}"}; do purge_agent_worktrees "$r"; done
     log 'Tier 3 done'
