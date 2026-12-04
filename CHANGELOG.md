@@ -173,10 +173,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     several on one line in order, and ends an empty body at its own closing line. Where it could disagree with
     bash on a body's start or end (a quote left open, `<<` in `a=( )`, a delimiter that is not a plain word, a
     closing line with extra blanks, a heredoc in backticks or `$( )` closed on its line, a newline in a `$( )`
-    opened after the `<<`), the command asks.
+    opened after the `<<`, a closing line that backslash-newline joining forms or breaks, `<<` in an array
+    subscript), the command asks.
   - A `#` inside a word (`$(true)#`, `\ #`, `a\`-newline-`#`) was taken for a comment, which hid the rest of its
-    line. A comment now starts only at the start of a word, as in bash; after a `)` or with a backtick in it,
-    the text is checked as commands or the command asks.
+    line. A comment now starts only at the start of a word, as in bash. Where the comment's end is unclear (after
+    a `)`, with a backtick in it, or after a `$( )` or backticks inside double quotes), the comment is dropped and
+    the command asks.
   - An assignment that may not run (`false && D=/tmp/x; rm -rf $D/...`, after `||`, before `&` or `|`, or in a
     loop, conditional, group, subshell or `coproc` body) was trusted. It now counts only when bash surely runs
     it; behind `&&` it counts for the commands joined to it by `&&`.

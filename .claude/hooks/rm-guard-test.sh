@@ -460,6 +460,16 @@ check ask "echo \`echo # x\`; rm -rf /workspaces/q" /tmp
 check ask "true # <<A${nl}rm -rf /workspaces/q" /tmp
 # a newline inside a \$( ) opened after <<EOF on the same line does not start the body
 check ask "cat <<EOF \$(echo${nl}rm -rf /workspaces/q${nl}EOF${nl})${nl}echo after${nl}EOF" /tmp
+# where the comment pass cannot tell where a comment ends, it asks and still drops the comment (#56 review 2)
+check ask "echo hi # \` '${nl}rm -rf /workspaces/q${nl}# ' \`" /tmp
+check deny "echo hi # \` '${nl}rm -rf x${nl}# ' \`" /tmp
+check ask "(true)# '${nl}rm -rf /workspaces/q${nl}# '" /tmp
+check ask "echo \"\$(echo a # \"${nl})\"; rm -rf /workspaces/q #\" #\")\" \`\`" /tmp
+# a closing line joined from backslash-newline, and << inside an array subscript (#56 review 2)
+check ask "cat <<EOF${nl}E\\${nl}OF${nl}rm -rf /workspaces/q${nl}EOF" /tmp
+check pass "cat <<EOF${nl}rm -rf /workspaces/q \\${nl}b${nl}EOF${nl}rm -rf /tmp/x/y" /tmp
+check ask "a[1<<2 ]=x${nl}rm -rf /workspaces/q${nl}2" /tmp
+check pass "a[1]=x; cat <<EOF${nl}rm -rf /workspaces/q${nl}EOF${nl}rm -rf /tmp/x/y" /tmp
 # an assignment that may not run, or runs in a subshell or a body, is not trusted
 check ask "false && D=/tmp/x; rm -rf \$D/workspaces/q" /tmp
 check ask "[ -d /nope ] && HOME=/tmp/x; rm -rf \$HOME/.ssh" /tmp

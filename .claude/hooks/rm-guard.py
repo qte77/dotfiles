@@ -116,6 +116,8 @@ def read_bodies(command: str, start: int, pending: list[Pending], found: list[He
             end = len(command) if newline < 0 else newline
             text = command[line:end]
             if (text.lstrip("\t") if dash else text) == word:
+                if not quoted and joined_close_differs(command[start:end], word, dash):
+                    raise ValueError("closing line moved by backslash-newline")
                 found.append((op, start, line, end, quoted))
                 start = end + 1
                 break
@@ -125,6 +127,19 @@ def read_bodies(command: str, start: int, pending: list[Pending], found: list[He
                 return None
             line = newline + 1
     return end
+
+
+def joined_close_differs(text: str, word: str, dash: bool) -> bool:
+    """Whether joining backslash-newline pairs, as bash does in an unquoted body, moves the closing line of text (a
+    body through its raw closing line): an earlier joined line is the word, or the last line no longer is.
+
+    Reason (#56 review 2): `E\\`, newline, `OF` closes the body in bash, so the lines after it run. Even runs of
+    backslashes are joined too, which can only add asks.
+    """
+    if "\\\n" not in text:
+        return False
+    lines = [t.lstrip("\t") if dash else t for t in text.replace("\\\n", "").split("\n")]
+    return lines[-1] != word or word in lines[:-1]
 
 
 def nested_step(command: str, i: int, stack: list[tuple[str, str]]) -> int:
@@ -254,7 +269,9 @@ def open_heredoc(command: str, i: int, depth: int, pending: list[Pending]) -> in
     when the delimiter is not a plain word."""
     if command.startswith("<<<", i):
         return i + 3
-    if not (match := HEREDOC_START.match(command, i)):
+    # Reason (#56 review 2): in `a[1<<2 ]=x` the `<<` is in an array subscript, where bash starts no body.
+    word = command[max(command.rfind(c, 0, i) for c in " \t\n;&|()<>") + 1:i]
+    if word.rfind("[") > word.rfind("]") or not (match := HEREDOC_START.match(command, i)):
         return -1
     pending.append((i, match.group(3), bool(match.group(2)), depth, bool(match.group(1))))
     return match.end()
@@ -271,39 +288,36 @@ def strip_heredocs(command: str, docs: list[Heredoc]) -> str:
     return "".join(out) + command[last:]
 
 
-def strip_comments(command: str) -> str:
-    """Drop shell comments: an unquoted '#' at the start of a word up to the newline (bash semantics).
+def strip_comments(command: str) -> tuple[str, bool]:
+    """Drop shell comments: an unquoted '#' at the start of a word up to the newline (bash semantics). Also return
+    whether a comment's extent could differ from bash's, so the caller asks.
 
     Reason: shlex cannot tell a quoted "#" operand from a comment, and a quoted '#' must stay an operand.
+    Reason (#56 review 2): keeping unsure comment text let a quote in it hide later commands. An unsure comment is
+    dropped all the same, and the command asks: after a ')' (see word_start), with a backtick in the comment (bash
+    may end backtick text there first), and after a `$( )` or backticks opened inside double quotes (bash reads
+    quotes and comments afresh in there, this pass does not).
     """
-    out, quote, i, n = [], "", 0, len(command)
+    out, quote, unsure, i, n = [], "", False, 0, len(command)
+    nested = False  # a `$(` or backtick was seen inside double quotes
     while i < n:
         ch = command[i]
-        if quote:
-            if ch == "\\" and quote == '"' and i + 1 < n:
-                out.append(command[i:i + 2])
-                i += 2
-                continue
-            out.append(ch)
-            if ch == quote:
-                quote = ""
-        elif ch == "\\" and i + 1 < n:
+        if ch == "\\" and quote != "'" and i + 1 < n:
             out.append(command[i:i + 2])
             i += 2
             continue
-        elif ch in "'\"":
-            quote = ch
-            out.append(ch)
-        elif ch == "#" and word_start(command, i) and "`" not in command[i:line_end(command, i)]:
-            # Reason: after a ')' (see word_start) or with a backtick in it (bash may end the backtick text there,
-            # which this pass does not track), the text is kept and checked as commands.
-            while i < n and command[i] != "\n":
-                i += 1
-            continue
-        else:
-            out.append(ch)
+        if ch == "#" and (nested or not quote) and (start := word_start(command, i)) is not False:
+            end = line_end(command, i)
+            unsure = unsure or nested or start is None or "`" in command[i:end]
+            if not quote:
+                i = end
+                continue
+        nested = nested or (quote == '"' and (ch == "`" or command.startswith("$(", i)))
+        if ch in "'\"" and quote in ("", ch):
+            quote = "" if quote else ch
+        out.append(ch)
         i += 1
-    return "".join(out)
+    return "".join(out), unsure
 
 
 # Reason: shlex returns a quoted ";" or "&&" (and an escaped \;) as the same text as a real operator. Operator
@@ -881,7 +895,7 @@ def analyze(command: str, cwd: str | None, depth: int = 0) -> list[str]:
     active_bodies = [command[start:end] for _, start, end, _, quoted in docs if not quoted]
     command = strip_heredocs(command, docs)
     # Reason: bash joins backslash-newline continuations before splitting words; do the same.
-    command = strip_comments(command.replace("\\\n", ""))
+    command, comment_unsure = strip_comments(command.replace("\\\n", ""))
     # Reason: shlex splits "2>&1" on '&' into a fake operator and operand; fd duplications and /dev/null
     # redirects never name a target, so remove them before lexing.
     command = FD_REDIRECT.sub(" ", command)
@@ -896,8 +910,9 @@ def analyze(command: str, cwd: str | None, depth: int = 0) -> list[str]:
         reasons = ["command could not be parsed"]
     else:
         reasons = segment_reasons(*split, command, cwd)
-    if not closed:
-        reasons.append("a quote, expansion or heredoc could not be read as bash reads it; the command was not checked")
+    if not closed or comment_unsure:
+        reasons.append("a quote, expansion, comment or heredoc could not be read as bash reads it; the command was not "
+                       "checked")
     for text, literal in [(command, False), *((body, True) for body in active_bodies)]:
         reasons += substitution_reasons(text, literal, depth)
     return reasons
