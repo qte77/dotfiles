@@ -167,6 +167,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- `.claude/hooks/rm-guard.py` (#55, review follow-ups of #54). Each case below has a test row in `rm-guard-test.sh`:
+  - Text that only looked like a heredoc (`<<<EOF`, `"<<EOF"`, `$((1<<EOF))`, `$[ ]`, `${ }`, a comment) hid
+    the lines after it, which bash runs. One linear scan now finds heredocs only where bash starts one, reads
+    several on one line in order, and ends an empty body at its own closing line. Where it could disagree with
+    bash on a body's start or end (a quote left open, `<<` in `a=( )`, a delimiter that is not a plain word, a
+    closing line with extra blanks, a heredoc in backticks or `$( )` closed on its line), the command asks.
+  - An assignment that may not run (`false && D=/tmp/x; rm -rf $D/...`, after `||`, before `&` or `|`, or in a
+    loop, conditional, group, subshell or `coproc` body) was trusted. It now counts only when bash surely runs
+    it; behind `&&` it counts for the commands joined to it by `&&`.
+  - `coproc NAME (rm ...)` now asks.
+  - `printf -v $Y`, `read $Y` and `export $Y=...` can set any name, so they turn off variable tracking.
+  - A 100,000-character word took minutes (the old heredoc pattern backtracked); it now takes about 0.4 s.
+  - Malformed input exited 1 with a traceback. The hook now answers "ask" ("rm-guard: internal error") and
+    exits 0, so it fails closed without `"onFailure": "block"`.
+  - `rm-guard.md` now names `eval`, `sh -c`/`bash -c`, `env -S`, aliases and a heredoc piped to a shell as
+    outside the check.
+
 - `.claude/hooks/rm-guard.py` (#51): seven forms ran an `rm` the hook never saw, so it passed with no
   prompt. Each now asks, with a case in `rm-guard-test.sh`:
   - `$( )`, backticks, `<( )` and `>( )`, quoted or not and in an assignment value. Each body is checked

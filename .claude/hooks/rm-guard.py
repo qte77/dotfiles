@@ -17,6 +17,7 @@ import os
 import re
 import shlex
 import sys
+import traceback
 
 # Policy (documented in rm-guard.md next to this file):
 # - SCRATCH roots: rm, rmdir, mkdir (and mv, still behind its ask rule) run without a prompt.
@@ -65,8 +66,16 @@ def inside_roots(path: str, roots: tuple[str, ...] = ROOTS) -> bool:
     return any(real.startswith(root + "/") for root in roots)
 
 
-HEREDOC = re.compile(r"(\S*)[ \t]*<<-?[ \t]*(['\"]?)(\w+)\2[^\n]*\n(.*?)\n[ \t]*\3[ \t]*(?=\n|$)", re.S)
+# A delimiter read here is a plain word, bare or in one pair of quotes, ending at a blank, an operator or the line end.
+HEREDOC_START = re.compile(r"<<(-?)[ \t]*(['\"]?)(\w+)\2(?=[ \t\n;&|<>)]|$)")
 SHELLS = {"bash", "sh", "zsh", "dash"}
+# Openers of quotes and expansions, longest first, with their closers and kinds. Only in "code" (the top level,
+# $( ), ( ) and backticks) does `<<` start a heredoc and a newline end the line its bodies follow.
+NESTED = (("$((", "))", "arith"), ("$(", ")", "code"), ("$[", "]", "arith"), ("${", "}", "param"),
+          ("((", "))", "arith"), ("(", ")", "code"), ("`", "`", "code"), ('"', '"', "quote"))
+TOP = ("", "code")
+# (index of the <<, body start, body end, end of the closing line, delimiter quoted)
+Heredoc = tuple[int, int, int, int, bool]
 
 
 def unquote(command: str) -> str:
@@ -88,15 +97,130 @@ def usable_dir(cwd: object) -> str | None:
     return cwd
 
 
-def strip_heredocs(command: str) -> str:
+Pending = tuple[int, str, bool, int, bool]  # (index of the <<, word, quoted, stack depth, <<- form)
+
+
+def read_bodies(command: str, start: int, pending: list[Pending], found: list[Heredoc]) -> int | None:
+    """Read the bodies of the heredocs opened on one line, from start; return the end of the last closing line, or
+    None when a closing line is missing.
+
+    Reason: bash ends a body only at a line that is the word alone (after leading tabs for <<-). A line that is the
+    word with other blanks around it raises ValueError: a reading that differs from bash could take real commands
+    for body text, so the caller asks.
+    """
+    end = start
+    for op, word, quoted, _, dash in pending:
+        line = start
+        while True:
+            newline = command.find("\n", line)
+            end = len(command) if newline < 0 else newline
+            text = command[line:end]
+            if (text.lstrip("\t") if dash else text) == word:
+                found.append((op, start, line, end, quoted))
+                start = end + 1
+                break
+            if text.strip(" \t") == word:
+                raise ValueError("closing line with blanks")
+            if newline < 0:
+                return None
+            line = newline + 1
+    return end
+
+
+def nested_step(command: str, i: int, stack: list[tuple[str, str]]) -> int:
+    """At i, pop the innermost quote or expansion when it closes there, or push one that opens there; return the
+    index after it (i + 1 when nothing opens or closes at i)."""
+    closer, kind = stack[-1] if stack else TOP
+    if closer and command.startswith(closer, i):
+        stack.pop()
+        return i + len(closer)
+    if kind == "param" and command[i] == "{":
+        stack.append(("}", "param"))
+        return i + 1
+    # Reason: `<<` in an array assignment `a=(...)` is a syntax error that skips only its own line; bash runs the next,
+    # so heredocs() asks for it.
+    if kind == "code" and i > 0 and command.startswith("=(", i - 1):
+        stack.append((")", "array"))
+        return i + 1
+    for opener, inner_closer, inner_kind in NESTED:
+        if not command.startswith(opener, i):
+            continue
+        # Reason: in double quotes and ${ } a ( is a plain character; in arithmetic it groups, still arithmetic.
+        if opener in ("(", "((") and kind in ("quote", "param"):
+            return i + 1
+        stack.append((inner_closer, "arith" if kind == "arith" and opener == "(" else inner_kind))
+        return i + len(opener)
+    return i + 1
+
+
+def heredocs(command: str) -> tuple[list[Heredoc], bool]:
+    """Each heredoc bash reads, in order, and whether every quote and expansion closes.
+
+    Reason (dotfiles#55): `<<` in a here-string (`<<<`), quotes, a comment, `$(( ))`, `$[ ]` or `${ }` starts no
+    body, and bash runs the lines after it. One pass with a stack of open quotes and expansions, so a long word
+    cannot make it slow. A body without its closing line ends the search: bash reads it to the end, so nothing after
+    it runs, and the rest is checked as commands. Where this scan and bash could disagree on where a body starts or
+    ends, real commands could be taken for body text, so the result is "not closed" and the caller asks: a quote or
+    expansion left open (bash reads a ' inside "${x:-...}" as a quote, shlex does not), `<<` in an array assignment,
+    a delimiter that is not a plain word, a closing line with extra blanks, or a heredoc whose `$( )`, `( )` or
+    backticks close on its own line (bash ends it at a backtick, reads the next lines for `$( )`).
+    """
+    found: list[Heredoc] = []
+    pending: list[Pending] = []
+    stack: list[tuple[str, str]] = []
+    i, n = 0, len(command)
+    while i < n:
+        kind, ch = (stack[-1] if stack else TOP)[1], command[i]
+        if ch == "\\":
+            i += 2
+            continue
+        code = kind == "code"
+        if code and ch == "\n" and pending:
+            try:
+                end = read_bodies(command, i + 1, pending, found)
+            except ValueError:
+                return found, False
+            if end is None:
+                break
+            i, pending = end, []
+            continue
+        if kind == "array" and command.startswith("<<", i):
+            return found, False
+        if kind != "quote" and ch == "'":
+            # Reason: inside $'...' a backslash escapes a quote; inside '...' nothing does.
+            try:
+                i = closing(command, i + 1, "'", escapes=command[i - 1:i] == "$") + 1
+            except ValueError:
+                return found, False
+            continue
+        if code and ch == "#" and (i == 0 or command[i - 1] in " \t\n;&|()"):
+            newline = command.find("\n", i)
+            i = n if newline < 0 else newline
+            continue
+        if code and command.startswith("<<", i):
+            if command.startswith("<<<", i):
+                i += 3
+                continue
+            if not (match := HEREDOC_START.match(command, i)):
+                return found, False
+            pending.append((i, match.group(3), bool(match.group(2)), len(stack), bool(match.group(1))))
+            i = match.end()
+            continue
+        i = nested_step(command, i, stack)
+        if any(doc[3] > len(stack) for doc in pending):
+            return found, False
+    return found, not stack
+
+
+def strip_heredocs(command: str, docs: list[Heredoc]) -> str:
     """Drop heredoc bodies (data, often with stray quotes), except bodies fed to a shell, which are commands."""
-    def keep_or_drop(match: re.Match) -> str:
-        line_start = command.rfind("\n", 0, match.start()) + 1
-        line = command[line_start:match.start()] + match.group(1)
-        fed_to_shell = any(os.path.basename(w) in SHELLS for w in line.split())
-        head = match.group(0).split("\n", 1)[0]
-        return match.group(0) if fed_to_shell else head + "\n"
-    return HEREDOC.sub(keep_or_drop, command)
+    out, last = [], 0
+    for op, start, _, close_end, _ in docs:
+        line = command[command.rfind("\n", 0, op) + 1:op]
+        if not any(os.path.basename(w) in SHELLS for w in line.split()):
+            out.append(command[last:start])
+            last = close_end
+    return "".join(out) + command[last:]
 
 
 def strip_comments(command: str) -> str:
@@ -162,10 +286,11 @@ def protect_operators(command: str) -> str:
     return "".join(out)
 
 
-def segments(command: str) -> list[list[str]] | None:
-    """Split into command word lists on unquoted shell operators; None when unparseable.
+def segments(command: str) -> tuple[list[list[str]], list[str]] | None:
+    """Split into command word lists on unquoted shell operators, with the operator run after each list (a run like
+    ";\\n" or "&&\\n" stays together; "" after the last); None when unparseable.
 
-    The caller must reject input that already holds a stand-in (main() does), or it is read as an operator.
+    The caller must reject input that already holds a stand-in (analyze() does), or it is read as an operator.
     """
     assert not any(c in RESTORE for c in command), "stand-in in input: the caller must reject it first"
     lexer = shlex.shlex(protect_operators(command), posix=True, punctuation_chars=";&|\n")
@@ -176,14 +301,67 @@ def segments(command: str) -> list[list[str]] | None:
         tokens = list(lexer)
     except ValueError:
         return None
-    out: list[list[str]] = [[]]
+    parsed: list[list[str]] = []
+    ops: list[str] = []
+    words: list[str] = []
     for token in tokens:
         # Reason: an empty token ("" or '') is an operand; set("") <= anything would make it a separator.
         if token in OPERATORS or token and set(token) <= set(";&|\n"):
-            out.append([])
+            if words:
+                parsed.append(words)
+                ops.append("")
+                words = []
+            if ops:
+                ops[-1] += token
         else:
-            out[-1].append("".join(RESTORE.get(c, c) for c in token))
-    return [words for words in out if words]
+            words.append("".join(RESTORE.get(c, c) for c in token))
+    if words:
+        parsed.append(words)
+        ops.append("")
+    return parsed, ops
+
+
+def operator_kind(run: str) -> str:
+    """sep (; or a newline), bg (&), andor (&& or ||), pipe (| or |&), or other (;; and anything unusual)."""
+    run = run.replace("\n", "")
+    return {"": "sep", ";": "sep", "&": "bg", "&&": "andor", "||": "andor", "|": "pipe", "|&": "pipe"}.get(run, "other")
+
+
+# A leading word that opens a compound command, whose body may run zero, one or many times, or in a subshell.
+OPENERS = {"if", "then", "else", "elif", "while", "until", "do", "for", "select", "case", "coproc", "function", "{"}
+
+
+def assignment_scopes(parsed: list[list[str]], ops: list[str]) -> list[int]:
+    """For each segment, the index of the first later segment that may run without it having run in this shell:
+    len(parsed) when it surely runs, k + 1 when it may not run at all.
+
+    Reason (dotfiles#55): `false && D=x; rm $D`, `D=x &`, `D=x | ...` and an assignment in a loop, conditional,
+    group or subshell body may not run, or not in this shell, so its value cannot be trusted. A segment counts when
+    it starts a list (after ; & or a newline), is not piped, its and-or list does not end in & or an unusual
+    operator, and no compound command opened at or before it (the rest of the command is not trusted after one).
+    Behind `&&` (`cd /x && D=/tmp/y && rm $D`) it counts only for the segments joined to it by `&&`: they run only
+    if it ran.
+    """
+    kinds = [operator_kind(run) for run in ops]
+    joined = [run.replace("\n", "") == "&&" for run in ops]
+    out, opened = [], False
+    for k, words in enumerate(parsed):
+        opened = opened or words[0] in OPENERS or any(w.startswith("(") for w in words)
+        end = k
+        while kinds[end] in ("andor", "pipe") and end + 1 < len(kinds):
+            end += 1
+        if opened or kinds[k] in ("pipe", "other") or kinds[end] != "sep":
+            out.append(k + 1)
+        elif k == 0 or kinds[k - 1] in ("sep", "bg"):
+            out.append(len(parsed))
+        elif joined[k - 1]:
+            scope = k
+            while joined[scope]:
+                scope += 1
+            out.append(scope + 1)
+        else:
+            out.append(k + 1)
+    return out
 
 
 def closing(text: str, i: int, char: str, escapes: bool) -> int:
@@ -273,6 +451,26 @@ def plain_assignment(words: list[str]) -> bool:
     return bool(words) and all(ASSIGN.match(w) for w in words)
 
 
+# Builtins whose operands name variables to set.
+SETTERS = {"export", "declare", "typeset", "local", "readonly", "read", "mapfile", "readarray", "getopts", "unset"}
+
+
+def indirect_write(cmd: str, operands: list[str]) -> bool:
+    """True when a variable-setting builtin gets a name built from an expansion (`printf -v $Y`, `read $Y`,
+    `export $Y=...`), which can be any name.
+
+    Reason (dotfiles#55): the name is known only when the command runs, so no name can be trusted.
+    """
+    if cmd == "printf":
+        names = [b for a, b in itertools.pairwise(operands) if a == "-v"]
+        names += [w[2:] for w in operands if w.startswith("-v") and len(w) > 2]
+    elif cmd in SETTERS:
+        names = [w.split("=", 1)[0] for w in operands]
+    else:
+        return False
+    return any(c in name for name in names for c in "$`")
+
+
 def unknown_names(parsed: list[list[str]], command: str) -> set[str] | None:
     """Names set by a plain assignment that something else in the command may also change; None when no name can be
     trusted at all.
@@ -293,7 +491,7 @@ def unknown_names(parsed: list[list[str]], command: str) -> set[str] | None:
             continue
         cmd, operands, _, _ = command_word(words)
         if cmd in ("eval", "source", ".") or (cmd in ("declare", "typeset", "local") and any(
-                re.match(r"^-[a-zA-Z]*n", w) for w in operands)):
+                re.match(r"^-[a-zA-Z]*n", w) for w in operands)) or indirect_write(cmd, operands):
             return None
         loop = loop or words[0].lstrip("({") in LOOPS
         tokens += [t.lstrip("({") for w in words for t in w.split()]
@@ -304,11 +502,12 @@ def unknown_names(parsed: list[list[str]], command: str) -> set[str] | None:
             or any(t == name or t.startswith((name + "=", name + "+=", name + "[")) for t in tokens)}
 
 
-def record_assignments(words: list[str], env: dict[str, str], unknown: set[str] | None) -> bool:
+def record_assignments(words: list[str], env: dict[str, str], unknown: set[str] | None, trusted: bool) -> bool:
     """For a segment made only of NAME=value words, remember literal values; return True if it was such a segment.
 
-    A name in unknown (or every name, when unknown is None) is forgotten instead, and so is a value with whitespace,
-    which an unquoted $NAME splits into several targets, or with an expansion or a glob, which is not resolved here.
+    A name in unknown (or every name, when unknown is None, or the segment may not run: not trusted) is forgotten
+    instead, and so is a value with whitespace, which an unquoted $NAME splits into several targets, or with an
+    expansion or a glob, which is not resolved here.
     """
     if not plain_assignment(words):
         return False
@@ -317,7 +516,7 @@ def record_assignments(words: list[str], env: dict[str, str], unknown: set[str] 
         value = expand(value, env)
         # Reason (review of dotfiles#54): a forgotten name is replaced by a marker, not left as $NAME, so that a
         # literal mkdir prefix ("mkdir -p /tmp/x/$D" with D=../../etc) cannot pass on a value that may hold '..'.
-        if unknown is None or name in unknown or re.search(r"\s", value) or UNSAFE.search(value):
+        if not trusted or unknown is None or name in unknown or re.search(r"\s", value) or UNSAFE.search(value):
             env[name] = FORGOTTEN
         else:
             env[name] = value
@@ -478,7 +677,8 @@ def outside_target(words: list[str], env: dict[str, str] | None = None, cwd: str
             return f"command word '{cmd}' may run {cmd.replace('$', '')}"
         # Reason: wrapper options that take a value ("timeout -s KILL rm", "env -u X rm") shift the command word;
         # if a guarded name still follows a wrapper, the parse is not certain, so ask.
-        if saw_wrapper and any(os.path.basename(w) in COMMANDS for w in words):
+        # Reason (dotfiles#55): `coproc NAME (rm ...)` puts the guarded name after a ( in the same word.
+        if saw_wrapper and any(os.path.basename(w.lstrip("({")) in COMMANDS for w in words):
             return "a wrapper with options precedes a guarded command and could not be parsed with certainty"
         return None
     if via_xargs:
@@ -571,10 +771,12 @@ def untracked_directory(parsed: list[list[str]], command: str) -> bool:
                 or any(w != "cd" and w.replace("$", "") == "cd" for w in (ws[0].lstrip("({") for ws in parsed)))
 
 
-def segment_reasons(parsed: list[list[str]], command: str, cwd: str | None) -> list[str]:
+def segment_reasons(parsed: list[list[str]], ops: list[str], command: str, cwd: str | None) -> list[str]:
     """Walk the segments in order, tracking literal assignments, cd and symlink creation; collect ask reasons."""
     env: dict[str, str] = {}
     unknown = unknown_names(parsed, command)
+    scopes = assignment_scopes(parsed, ops)
+    expiry: dict[str, int] = {}  # name -> index of the first segment where its recorded value no longer holds
     reasons = []
     # Reason (dotfiles#51): a function body runs later, with values and a directory not tracked here, and a case arm
     # runs by pattern with its command after the pattern word; from either on, every guarded command asks.
@@ -583,9 +785,17 @@ def segment_reasons(parsed: list[list[str]], command: str, cwd: str | None) -> l
     symlinked = False
     if untracked:
         cwd = None
-    for words in parsed:
+    for k, words in enumerate(parsed):
+        for name in [name for name, until in expiry.items() if until <= k]:
+            env[name] = FORGOTTEN
+            del expiry[name]
         # Reason: "D=/tmp/x; mkdir -p $D" is a common agent idiom; literal assignments are resolved, not guessed.
-        if record_assignments(words, env, unknown):
+        if record_assignments(words, env, unknown, scopes[k] > k + 1):
+            for word in words:
+                name = ASSIGN.match(word).group(1)
+                expiry.pop(name, None)
+                if scopes[k] < len(parsed):
+                    expiry[name] = scopes[k]
             continue
         if (deferred := deferred or deferral(words)) == FUNCTION_DEFINED:
             untracked, cwd = True, None
@@ -617,8 +827,9 @@ def analyze(command: str, cwd: str | None, depth: int = 0) -> list[str]:
         return ["command substitutions are nested too deeply to check"]
     # Reason: an unquoted heredoc delimiter (<<EOF) leaves $( ) and backticks in the body active; the body is data
     # otherwise, so only its substitutions are checked.
-    active_bodies = [m.group(4) for m in HEREDOC.finditer(command) if not m.group(2)]
-    command = strip_heredocs(command)
+    docs, closed = heredocs(command)
+    active_bodies = [command[start:end] for _, start, end, _, quoted in docs if not quoted]
+    command = strip_heredocs(command, docs)
     # Reason: bash joins backslash-newline continuations before splitting words; do the same.
     command = strip_comments(command.replace("\\\n", ""))
     # Reason: shlex splits "2>&1" on '&' into a fake operator and operand; fd duplications and /dev/null
@@ -629,12 +840,14 @@ def analyze(command: str, cwd: str | None, depth: int = 0) -> list[str]:
         # split at all: a guarded name anywhere in it denies (rm, rmdir, mv) or asks (mkdir).
         reason = "command contains a reserved character (U+E000 to U+E003); remove it"
         return [Deny(reason) if re.search(r"\b(rm|rmdir|mv)\b", unquote(command)) else reason]
-    if (parsed := segments(command)) is None:
+    if (split := segments(command)) is None:
         # Reason: a guarded name can hide behind any prefix (`timeout 30`, `if true; then`, `{`) in text shlex
         # cannot split, so an unparseable command that names one always asks.
         reasons = ["command could not be parsed"]
     else:
-        reasons = segment_reasons(parsed, command, cwd)
+        reasons = segment_reasons(*split, command, cwd)
+    if not closed:
+        reasons.append("a quote, expansion or heredoc could not be read as bash reads it; the command was not checked")
     for text, literal in [(command, False), *((body, True) for body in active_bodies)]:
         reasons += substitution_reasons(text, literal, depth)
     return reasons
@@ -654,16 +867,28 @@ def substitution_reasons(text: str, literal: bool, depth: int) -> list[str]:
     return reasons
 
 
+def decide(reason: str) -> None:
+    print(json.dumps({"hookSpecificOutput": {
+        "hookEventName": "PreToolUse",
+        "permissionDecision": "deny" if isinstance(reason, Deny) else "ask",
+        "permissionDecisionReason": f"rm-guard: {reason}",
+    }}))
+
+
 def main() -> None:
-    data = json.load(sys.stdin)
-    command = (data.get("tool_input") or {}).get("command", "")
-    reason = first(analyze(command, usable_dir(data.get("cwd"))))
+    # Reason (dotfiles#55): an exception would exit 1, which Claude Code treats as a non-blocking error unless the
+    # hook entry sets "onFailure": "block". Asking here keeps the hook fail-closed without that setting.
+    try:
+        data = json.load(sys.stdin)
+        command = data.get("tool_input", {}).get("command", "")
+        if not isinstance(command, str):
+            raise TypeError("tool_input.command is not a string")
+        reason = first(analyze(command, usable_dir(data.get("cwd"))))
+    except Exception as error:
+        traceback.print_exc()
+        reason = f"internal error ({type(error).__name__}); the command was not checked"
     if reason:
-        print(json.dumps({"hookSpecificOutput": {
-            "hookEventName": "PreToolUse",
-            "permissionDecision": "deny" if isinstance(reason, Deny) else "ask",
-            "permissionDecisionReason": f"rm-guard: {reason}",
-        }}))
+        decide(reason)
 
 
 if __name__ == "__main__":

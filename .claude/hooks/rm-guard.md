@@ -67,18 +67,22 @@ removing quotes, backslashes and a `$` before a quote, so `r\m`, `m''v`, `r\<new
    `..`, wrappers (`timeout`, `nice`, `stdbuf`, `xargs`), extra operands or variables, so the hook resolves every
    target with `realpath` and returns "ask" when one falls outside the policy, or "deny" for a relative `rm`,
    `rmdir` or `mv` target (the reason goes to Claude; an "ask" reason goes to the user, per
-   code.claude.com/docs/en/hooks). It never returns "allow". If it
-   crashes, `"onFailure": "block"` blocks the Bash call (fail closed). That field needs Claude Code 2.1.295 or later
-   (code.claude.com/docs/en/hooks); an older version treats the crash as a non-blocking error and runs the command.
+   code.claude.com/docs/en/hooks). It never returns "allow". An error inside the check, or input that is not a
+   JSON object with a `tool_input` object and a string `command`, answers "ask" with the reason "rm-guard: internal
+   error (...)" and exits 0, with the traceback on stderr (dotfiles#55). Beyond that, `"onFailure": "block"`
+   blocks the Bash call when the hook exits with a code other than 0 or 2, fails to start or times out (fail
+   closed; checked against code.claude.com/docs/en/hooks on 2026-12-04). That field needs Claude Code 2.1.295 or
+   later; an older version treats a crash or a timeout as a non-blocking error and runs the command.
 
 Not a security boundary: `find -delete`, `git clean`, `python3 -c`, redirects and `cp` still change files without
 these commands. A command name split by quoting, a backslash or a line continuation (`r\m -rf /workspaces/q`,
 `m''v a b`, `r\<newline>m`), or quoted as `$'rm'` or `$"rm"`, is checked as that command, also behind a wrapper
 (`timeout`, `env`, `xargs`, `sudo`) or a path (`/bin/r\m`). A name built by expansion (`$'\x72m'`, `${X}m`,
 `r$@m`, backticks, a glob such as `/bin/r?`) is not seen: the hook stays silent and the normal permission rules
-decide. Directory tracking for relative cache targets misses a command word taken from a variable (`$X /etc`) and a
-function or alias defined in an earlier command. Repos that track their own `.claude/settings.json` with
-`rm`/`mkdir` ask rules keep prompting.
+decide. So is a command run through `eval` (`eval rm -rf /workspaces/q`), a shell's `-c` string (`sh -c`,
+`bash -c`), `env -S`, an alias, or a heredoc piped to a shell (`cat <<EOF | bash`). Directory tracking for relative
+cache targets misses a command word taken from a variable (`$X /etc`) and a function or alias defined in an earlier
+command. Repos that track their own `.claude/settings.json` with `rm`/`mkdir` ask rules keep prompting.
 
 Hidden commands and changed variables (2026-12-03, dotfiles#51):
 
@@ -90,11 +94,28 @@ Hidden commands and changed variables (2026-12-03, dotfiles#51):
   `function f`) or a `case` on, every `rm`, `rmdir` or `mv` asks: a body runs later with values and a
   directory not tracked here, and an arm's command follows its pattern word. A `mkdir` asks only where a
   header or pattern hides it (`f() { mkdir`, `x) mkdir`).
-- **`exec` and `coproc`** are wrappers.
-- **Variables.** A `NAME=value` segment is trusted only if nothing else in the command may change the
-  name:
+- **Heredocs** (dotfiles#55). A heredoc body is data and is dropped before the check (a body fed to a shell,
+  `bash <<EOF`, stays and is checked as commands). One pass over the command follows quotes and expansions, so
+  `<<WORD` starts a body only where bash starts one: not in a here-string (`<<<`), quotes, a comment, `$(( ))`,
+  `$[ ]` or `${ }`. Several heredocs on one line are read in order. A body ends only at a line that is the word
+  alone (after leading tabs for `<<-`). A body without its closing line ends the search: bash reads it to the
+  end, and the rest is checked as commands. Where the scan and bash could disagree on where a body starts or
+  ends, the command asks, since real commands could otherwise pass as body text: a quote or expansion that never
+  closes (bash reads a `'` inside `"${x:-...}"` as a quote, shlex does not), `<<` in an array assignment
+  (`a=(x <<EOF`), a delimiter that is not a plain word (`<<EOF-1`, `<<\E`), a closing line with extra blanks,
+  or a heredoc whose `$( )`, `( )` or backticks close on its own line.
+- **`exec` and `coproc`** are wrappers, also in the form `coproc NAME (rm ...)`.
+- **Variables.** A `NAME=value` segment is trusted only when bash surely runs it, in this shell, before the
+  segments after it (dotfiles#55), and nothing else in the command may change the name:
+  - It must start a list (after `;`, `&` or a newline), not be piped, and its `&&`/`||` list must not end in
+    `&`. Behind `&&` it holds only for the segments joined to it by `&&`, which run only if it ran
+    (`cd /tmp && D=/tmp/x && mkdir $D/a`); after them (`[ -d /nope ] && D=/tmp/x; rm -rf $D/q`) it is
+    untrusted. Behind `||`, before `&` or `|`, or at or after the start of a loop, conditional, `{ }` group,
+    `( )` subshell or `coproc`, the name is untrusted for the rest of the command.
   - Any other word naming it, wherever it stands, untrusts it (`export`, `declare`, `read`, `for`,
     `unset`, `printf -v`, `+=`, `NAME[i]=`, `${NAME:=}`). So does a second assignment inside a loop.
+  - A variable-setting builtin given a name built by expansion (`printf -v $Y`, `read $Y`, `export $Y=...`)
+    can set any name, so it turns off variable tracking for the whole command.
   - A value with whitespace is not used, since an unquoted `$NAME` splits it.
   - `eval`, `source`, `.`, a nameref (`declare -n`) or any `IFS` write turns off variable tracking for
     the whole command.

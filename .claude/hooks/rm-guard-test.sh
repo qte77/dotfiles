@@ -19,6 +19,9 @@ verdict() {  # verdict <want> <label> <hook output> <hook exit status>: record a
   got=$(printf '%s' "$3" | jq -r '.hookSpecificOutput.permissionDecision // empty' 2>/dev/null)
   [ -n "$3" ] && [ -z "$got" ] && got=malformed
   [ -z "$got" ] && got=pass
+  # Reason (dotfiles#55): the hook answers "ask" when it fails inside; only a case that wants that may pass on it.
+  printf '%s' "$3" | jq -e '.hookSpecificOutput.permissionDecisionReason // ""
+    | startswith("rm-guard: internal error")' >/dev/null 2>&1 && got=error
   [ "$4" = 0 ] || got="crash(exit $4)"
   if [ "$got" != "$1" ]; then
     fail=1; printf 'FAIL want=%s got=%s: %s\n' "$1" "$got" "$(printf '%s' "$2" | tr '\n' '~')"
@@ -418,5 +421,76 @@ check pass "exec rm -rf /tmp/x/y" /tmp
 # --- a cwd field the hook cannot use (NUL, lone surrogate) leaves the directory unknown: ask (review of dotfiles#50)
 check_raw ask '{"tool_name":"Bash","tool_input":{"command":"rm -rf node_modules"},"cwd":"/tmp/\u0000"}'
 check_raw ask '{"tool_name":"Bash","tool_input":{"command":"rm -rf node_modules"},"cwd":"/tmp/\ud800"}'
+# --- review follow-ups of dotfiles#54 (dotfiles#55)
+# text that only looks like a heredoc (here-string, quotes, arithmetic, ${ }, a comment) starts no body
+check ask "cat <<<EOF${nl}rm -rf /workspaces/q${nl}EOF" /tmp
+check ask "cat <<<true${nl}rm -rf /tmp/x/../../workspaces/q${nl}true" /tmp
+check ask "echo \"<<EOF\"${nl}rm -rf /workspaces/q${nl}EOF" /tmp
+check ask "echo \$((1<<EOF))${nl}rm -rf /workspaces/q${nl}EOF" /tmp
+check ask "echo \$[1<<EOF]${nl}rm -rf /workspaces/q${nl}EOF" /tmp
+check ask "echo \${x/<<EOF/}${nl}rm -rf /workspaces/q${nl}EOF" /tmp
+check ask "# cat <<EOF${nl}rm -rf /workspaces/q${nl}EOF" /tmp
+check ask "echo \"\$(echo \")<<EOF\")\"${nl}rm -rf /workspaces/q${nl}EOF" /tmp
+check ask "echo \"\${x:-\"<<EOF\"}\"${nl}rm -rf /workspaces/q${nl}EOF" /tmp
+check ask "a=(x <<EOF${nl}rm -rf /workspaces/q${nl}EOF${nl})" /tmp
+# where the scan and bash could disagree on a body's start or end, ask: a heredoc whose backticks or $( ) close on
+# its line, << in an array, a delimiter that is not a plain word, a closing line with blanks, a quote left open
+check ask "echo \`cat <<EOF\`${nl}rm -rf /workspaces/q${nl}EOF" /tmp
+check ask "echo \$(cat <<EOF)${nl}rm -rf /workspaces/q${nl}EOF" /tmp
+check ask "echo \$(cat <<EOF)${nl}cat <<X${nl}EOF${nl}rm -rf /workspaces/q${nl}X" /tmp
+check ask "a=(x <<EOF${nl}cat <<A${nl})${nl}cat <<B${nl}A${nl}rm -rf /workspaces/q${nl}B" /tmp
+check ask "cat <<EOF-1${nl}EOF${nl}cat <<X${nl}EOF-1${nl}rm -rf /workspaces/q${nl}X" /tmp
+check ask "cat <<\\E${nl}E${nl}cat <<X${nl}E${nl}rm -rf /workspaces/q${nl}X" /tmp
+check ask "cat <<EOF${nl} EOF${nl}cat <<X${nl}EOF${nl}rm -rf /workspaces/q${nl}X" /tmp
+check ask "echo \"\${x:-it's}\"; cat <<EOF${nl}'${nl}EOF${nl}rm -rf /workspaces/q${nl}: '" /tmp
+check pass "cat <<-EOF${nl}"$'\t'"rm -rf /workspaces/q${nl}"$'\t'"EOF${nl}rm -rf /tmp/x/y" /tmp
+# a real heredoc still hides its body: two on one line, one inside a substitution, quotes in the body
+check pass "cat <<A <<'B'${nl}rm -rf /workspaces/q${nl}A${nl}rm x${nl}B${nl}rm -rf /tmp/x/y" /tmp
+check pass "x=\$(cat <<'EOF'${nl}rm -rf /workspaces/q${nl}EOF${nl}); rm -rf /tmp/x/y" /tmp
+check pass "cat > /tmp/x.md <<'EOF'${nl}don't rm -rf /workspaces/q << \"ok${nl}EOF${nl}rm -rf /tmp/x/y" /tmp
+check pass "cat <<EOF; echo \"q${nl}x\"${nl}rm -rf /workspaces/q${nl}EOF${nl}rm -rf /tmp/x/y" /tmp
+# an assignment that may not run, or runs in a subshell or a body, is not trusted
+check ask "false && D=/tmp/x; rm -rf \$D/workspaces/q" /tmp
+check ask "[ -d /nope ] && HOME=/tmp/x; rm -rf \$HOME/.ssh" /tmp
+check ask "true || D=/tmp/x; rm -rf \$D/workspaces/q" /tmp
+check ask "false &&${nl}D=/tmp/x${nl}rm -rf \$D/workspaces/q" /tmp
+check ask "D=/tmp/x & rm -rf \$D/etc" /tmp
+check ask "D=/tmp/x && true & rm -rf \$D/etc" /tmp
+check ask "D=/tmp/x | true; rm -rf \$D/etc" /tmp
+check ask "{ false && D=/tmp/x; }; rm -rf \$D/etc" /tmp
+check ask "while false; do${nl}D=/tmp/x${nl}done${nl}rm -rf \$D/workspaces/q" /tmp
+check ask "if false; then${nl}D=/tmp/x${nl}fi${nl}rm -rf \$D/workspaces/q" /tmp
+check ask "(${nl}D=/tmp/x${nl})${nl}rm -rf \$D/workspaces/q" /tmp
+check ask "coproc {${nl}D=/tmp/x${nl}}${nl}rm -rf \$D/workspaces/q" /tmp
+check ask "true || D=/tmp/x && rm -rf \$D/workspaces/q" /tmp
+check ask "true && D=/tmp/x || rm -rf \$D/workspaces/q" /tmp
+check ask "cd /tmp && D=/tmp/x && true; rm -rf \$D/workspaces/q" /tmp
+check pass "true; D=/tmp/x${nl}rm -rf \$D/a" /tmp
+check pass "sleep 1 & D=/tmp/x; rm -rf \$D/a && ls \$D" /tmp
+# behind && it holds for the commands joined to it by &&, which run only if it ran
+check pass "cd /tmp && D=/tmp/x && mkdir -p \$D/a && rm -rf \$D/a" /tmp
+# an empty heredoc body ends at its own closing line, not at a later one
+check deny "cat > /tmp/x/f <<'EOF'${nl}EOF${nl}rm x${nl}EOF" /tmp
+# coproc NAME ( ... ) runs its subshell
+check ask "coproc NAME (rm -rf /workspaces/q)" /tmp
+# a name reached through another variable can be any name
+check ask "X=/tmp/x; Y=X; printf -v \$Y /etc; rm -rf \$X/a" /tmp
+check ask "X=/tmp/x; Y=X; read \$Y <<< /etc; rm -rf \$X/a" /tmp
+check ask "X=/tmp/x; Y=X; export \$Y=/etc; rm -rf \$X/a" /tmp
+check pass "X=/tmp/x; printf '%s' \"\$X\"; rm -rf \$X/a" /tmp
+# a long word stays fast (the hook timeout is 30 s)
+long=$(head -c 100000 /dev/zero | tr '\0' a)
+t0=$SECONDS
+check ask "echo $long; rm -rf /workspaces/q" /tmp
+check ask "echo ${long}<<<x; rm -rf /workspaces/q" /tmp
+[ $((SECONDS - t0)) -le 10 ] || { fail=1; echo "FAIL slow: two 100,000-character words took $((SECONDS - t0)) s"; }
+# input of the wrong shape answers "ask" through the internal-error path instead of crashing
+check_raw error ''
+check_raw error 'not json'
+check_raw error '[1, 2]'
+check_raw error '{"tool_name":"Bash","tool_input":"rm -rf /"}'
+check_raw error '{"tool_name":"Bash","tool_input":null}'
+check_raw error '{"tool_name":"Bash","tool_input":{"command":["rm","-rf","/"]}}'
+check_raw pass '{"tool_name":"Bash","tool_input":{}}'
 [ "$fail" -eq 0 ] && echo "rm-guard: all cases OK"
 exit "$fail"
