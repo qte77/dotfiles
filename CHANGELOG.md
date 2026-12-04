@@ -172,7 +172,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     the lines after it, which bash runs. One linear scan now finds heredocs only where bash starts one, reads
     several on one line in order, and ends an empty body at its own closing line. Where it could disagree with
     bash on a body's start or end (a quote left open, `<<` in `a=( )`, a delimiter that is not a plain word, a
-    closing line with extra blanks, a heredoc in backticks or `$( )` closed on its line), the command asks.
+    closing line with extra blanks, a heredoc in backticks or `$( )` closed on its line, a newline in a `$( )`
+    opened after the `<<`), the command asks.
+  - A `#` inside a word (`$(true)#`, `\ #`, `a\`-newline-`#`) was taken for a comment, which hid the rest of its
+    line. A comment now starts only at the start of a word, as in bash; after a `)` or with a backtick in it,
+    the text is checked as commands or the command asks.
   - An assignment that may not run (`false && D=/tmp/x; rm -rf $D/...`, after `||`, before `&` or `|`, or in a
     loop, conditional, group, subshell or `coproc` body) was trusted. It now counts only when bash surely runs
     it; behind `&&` it counts for the commands joined to it by `&&`.

@@ -162,8 +162,10 @@ def heredocs(command: str) -> tuple[list[Heredoc], bool]:
     it runs, and the rest is checked as commands. Where this scan and bash could disagree on where a body starts or
     ends, real commands could be taken for body text, so the result is "not closed" and the caller asks: a quote or
     expansion left open (bash reads a ' inside "${x:-...}" as a quote, shlex does not), `<<` in an array assignment,
-    a delimiter that is not a plain word, a closing line with extra blanks, or a heredoc whose `$( )`, `( )` or
-    backticks close on its own line (bash ends it at a backtick, reads the next lines for `$( )`).
+    a delimiter that is not a plain word, a closing line with extra blanks, a heredoc whose `$( )`, `( )` or
+    backticks close on its own line (bash ends it at a backtick, reads the next lines for `$( )`), a newline inside
+    a `$( )`, `( )` or backticks opened after the `<<` on its line, a `#` right after a `)`, or a comment in
+    backticks that holds a backtick.
     """
     found: list[Heredoc] = []
     pending: list[Pending] = []
@@ -176,6 +178,9 @@ def heredocs(command: str) -> tuple[list[Heredoc], bool]:
             continue
         code = kind == "code"
         if code and ch == "\n" and pending:
+            # Reason: bash reads a `$( )` opened after the `<<` to its end before it starts the body.
+            if any(doc[3] < len(stack) for doc in pending):
+                return found, False
             try:
                 end = read_bodies(command, i + 1, pending, found)
             except ValueError:
@@ -184,32 +189,75 @@ def heredocs(command: str) -> tuple[list[Heredoc], bool]:
                 break
             i, pending = end, []
             continue
-        if kind == "array" and command.startswith("<<", i):
-            return found, False
-        if kind != "quote" and ch == "'":
-            # Reason: inside $'...' a backslash escapes a quote; inside '...' nothing does.
-            try:
-                i = closing(command, i + 1, "'", escapes=command[i - 1:i] == "$") + 1
-            except ValueError:
-                return found, False
-            continue
-        if code and ch == "#" and (i == 0 or command[i - 1] in " \t\n;&|()"):
-            newline = command.find("\n", i)
-            i = n if newline < 0 else newline
-            continue
-        if code and command.startswith("<<", i):
-            if command.startswith("<<<", i):
-                i += 3
-                continue
-            if not (match := HEREDOC_START.match(command, i)):
-                return found, False
-            pending.append((i, match.group(3), bool(match.group(2)), len(stack), bool(match.group(1))))
-            i = match.end()
-            continue
-        i = nested_step(command, i, stack)
-        if any(doc[3] > len(stack) for doc in pending):
+        i = scan_step(command, i, kind, stack, pending)
+        if i < 0:
             return found, False
     return found, not stack
+
+
+def scan_step(command: str, i: int, kind: str, stack: list[tuple[str, str]], pending: list[Pending]) -> int:
+    """For heredocs(): step over the quote, comment, `<<` or expansion at i, adding a heredoc that opens there to
+    pending; return the index after it, or -1 where the scan and bash could disagree."""
+    ch, code = command[i], kind == "code"
+    if kind == "array" and command.startswith("<<", i):
+        return -1
+    if kind != "quote" and ch == "'":
+        # Reason: inside $'...' a backslash escapes a quote; inside '...' nothing does.
+        try:
+            return closing(command, i + 1, "'", escapes=command[i - 1:i] == "$") + 1
+        except ValueError:
+            return -1
+    if code and ch == "#" and (end := comment_end(command, i, stack)) is not None:
+        return end
+    if code and command.startswith("<<", i):
+        return open_heredoc(command, i, len(stack), pending)
+    after = nested_step(command, i, stack)
+    return -1 if any(doc[3] > len(stack) for doc in pending) else after
+
+
+def line_end(text: str, i: int) -> int:
+    """The index of the first newline at or after i, or the text's length."""
+    newline = text.find("\n", i)
+    return len(text) if newline < 0 else newline
+
+
+def word_start(text: str, i: int) -> bool | None:
+    """Whether a word starts at i, so a '#' there starts a comment: at the start of the text, or after a metacharacter
+    that no backslash escapes. None after a ')': it ends a word when it closes `( )`, not when it closes `$( )`.
+
+    Reason (#56 review): `$(true)#`, `\\ #` and `a\\<newline>#` are each one word in bash, not a comment.
+    """
+    if i == 0:
+        return True
+    j = i - 1
+    while j > 0 and text[j - 1] == "\\":
+        j -= 1
+    if (i - 1 - j) % 2 or text[i - 1] not in " \t\n;&|()<>":
+        return False
+    return None if text[i - 1] == ")" else True
+
+
+def comment_end(command: str, i: int, stack: list[tuple[str, str]]) -> int | None:
+    """For heredocs(): the end of the comment that starts at the '#' at i, None when it starts none, or -1 when the
+    scan cannot tell (see word_start) or the comment is in backticks and holds a backtick (bash ends the backtick
+    text there first)."""
+    start = word_start(command, i)
+    if start is False:
+        return None
+    end = line_end(command, i)
+    in_backticks = any(closer == "`" for closer, _ in stack)
+    return -1 if start is None or (in_backticks and "`" in command[i:end]) else end
+
+
+def open_heredoc(command: str, i: int, depth: int, pending: list[Pending]) -> int:
+    """At a `<<` in code, add the heredoc it opens to pending; return the index after its word, after a `<<<`, or -1
+    when the delimiter is not a plain word."""
+    if command.startswith("<<<", i):
+        return i + 3
+    if not (match := HEREDOC_START.match(command, i)):
+        return -1
+    pending.append((i, match.group(3), bool(match.group(2)), depth, bool(match.group(1))))
+    return match.end()
 
 
 def strip_heredocs(command: str, docs: list[Heredoc]) -> str:
@@ -246,7 +294,9 @@ def strip_comments(command: str) -> str:
         elif ch in "'\"":
             quote = ch
             out.append(ch)
-        elif ch == "#" and (i == 0 or command[i - 1] in " \t\n;&|()"):
+        elif ch == "#" and word_start(command, i) and "`" not in command[i:line_end(command, i)]:
+            # Reason: after a ')' (see word_start) or with a backtick in it (bash may end the backtick text there,
+            # which this pass does not track), the text is kept and checked as commands.
             while i < n and command[i] != "\n":
                 i += 1
             continue

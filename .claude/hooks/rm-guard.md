@@ -103,7 +103,12 @@ Hidden commands and changed variables (2026-12-03, dotfiles#51):
   ends, the command asks, since real commands could otherwise pass as body text: a quote or expansion that never
   closes (bash reads a `'` inside `"${x:-...}"` as a quote, shlex does not), `<<` in an array assignment
   (`a=(x <<EOF`), a delimiter that is not a plain word (`<<EOF-1`, `<<\E`), a closing line with extra blanks,
-  or a heredoc whose `$( )`, `( )` or backticks close on its own line.
+  a heredoc whose `$( )`, `( )` or backticks close on its own line, a newline inside a `$( )` opened after the
+  `<<` on its line (bash reads the substitution to its end first), a `#` right after a `)` (a comment after
+  `( )`, part of the word after `$( )`), or a comment in backticks that holds a backtick.
+- **Comments.** A `#` starts a comment only at the start of a word, as in bash: at the start of the command or
+  after an unescaped blank, newline or one of `;&|()<>`. `$(true)#`, `\ #` and `a\`-newline-`#` are words, not
+  comments. A `#` right after a `)` and a comment that holds a backtick are kept and checked as commands.
 - **`exec` and `coproc`** are wrappers, also in the form `coproc NAME (rm ...)`.
 - **Variables.** A `NAME=value` segment is trusted only when bash surely runs it, in this shell, before the
   segments after it (dotfiles#55), and nothing else in the command may change the name:

@@ -449,6 +449,17 @@ check pass "cat <<A <<'B'${nl}rm -rf /workspaces/q${nl}A${nl}rm x${nl}B${nl}rm -
 check pass "x=\$(cat <<'EOF'${nl}rm -rf /workspaces/q${nl}EOF${nl}); rm -rf /tmp/x/y" /tmp
 check pass "cat > /tmp/x.md <<'EOF'${nl}don't rm -rf /workspaces/q << \"ok${nl}EOF${nl}rm -rf /tmp/x/y" /tmp
 check pass "cat <<EOF; echo \"q${nl}x\"${nl}rm -rf /workspaces/q${nl}EOF${nl}rm -rf /tmp/x/y" /tmp
+# a '#' starts a comment only at the start of a word, and a comment in backticks ends at the backtick (#56 review)
+check ask "echo \$(true)#<<A${nl}cat <<B${nl}A${nl}rm -rf /workspaces/q${nl}B" /tmp
+check ask "echo \\ #<<A${nl}cat <<B${nl}A${nl}rm -rf /workspaces/q${nl}B" /tmp
+check ask "echo a\\${nl}#<<A${nl}cat <<B${nl}A${nl}rm -rf /workspaces/q${nl}B" /tmp
+check ask "echo \`echo # x\` <<A${nl}\` cat <<B${nl}A${nl}rm -rf /workspaces/q${nl}B" /tmp
+check ask "echo \$(true)#; rm -rf /workspaces/q" /tmp
+check ask "echo \\ #; rm -rf /workspaces/q" /tmp
+check ask "echo \`echo # x\`; rm -rf /workspaces/q" /tmp
+check ask "true # <<A${nl}rm -rf /workspaces/q" /tmp
+# a newline inside a \$( ) opened after <<EOF on the same line does not start the body
+check ask "cat <<EOF \$(echo${nl}rm -rf /workspaces/q${nl}EOF${nl})${nl}echo after${nl}EOF" /tmp
 # an assignment that may not run, or runs in a subshell or a body, is not trusted
 check ask "false && D=/tmp/x; rm -rf \$D/workspaces/q" /tmp
 check ask "[ -d /nope ] && HOME=/tmp/x; rm -rf \$HOME/.ssh" /tmp
