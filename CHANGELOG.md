@@ -167,6 +167,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- `.claude/hooks/rm-guard.py` (#57, items 1, 2, 5 and 10). Each case below has a test row in `rm-guard-test.sh`:
+  - A comment ending in a backslash was joined to the next line, which bash runs (`echo hi # c \`, newline,
+    `rm -rf /workspaces/q`). Comments are now stripped before continuations are joined, and a `#` after a
+    backslash-newline that follows a blank starts a comment (a backslash that ends a comment stays comment text).
+  - An assignment in a heredoc fed to a shell (`bash <<'EOF'`, `D=/tmp/x`, `EOF`) was trusted in the outer
+    command, and an outer value was trusted inside the body. A command with a body fed to a shell now trusts no
+    variable, and is also checked with every body dropped and with each fed body on its own, so quotes in a kept
+    body cannot hide a command outside it.
+  - A shell fed in forms other than a shell name before the `<<` on its line (`(bash)`, `{ bash; }`, `<<EOF bash`,
+    `cat <<EOF | bash`, `{ cat <<EOF`...`} | bash`, `exec <<EOF`...`bash`, a fifo, quoted or split names, `ksh`,
+    `. /dev/stdin`, `source /dev/stdin`) had its body dropped as data. Bodies now count as fed, and are checked as
+    commands, when a shell name stands anywhere in the command outside the bodies. A script written with a heredoc
+    and run in the same command now asks.
+  - A newline inside a multi-line `a=( )` while a heredoc is pending now asks.
 - `.claude/hooks/rm-guard.py` (#55, review follow-ups of #54). Each case below has a test row in `rm-guard-test.sh`:
   - Text that only looked like a heredoc (`<<<EOF`, `"<<EOF"`, `$((1<<EOF))`, `$[ ]`, `${ }`, a comment) hid
     the lines after it, which bash runs. One linear scan now finds heredocs only where bash starts one, reads

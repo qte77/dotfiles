@@ -80,7 +80,7 @@ these commands. A command name split by quoting, a backslash or a line continuat
 (`timeout`, `env`, `xargs`, `sudo`) or a path (`/bin/r\m`). A name built by expansion (`$'\x72m'`, `${X}m`,
 `r$@m`, backticks, a glob such as `/bin/r?`) is not seen: the hook stays silent and the normal permission rules
 decide. So is a command run through `eval` (`eval rm -rf /workspaces/q`), a shell's `-c` string (`sh -c`,
-`bash -c`), `env -S`, an alias, or a heredoc piped to a shell (`cat <<EOF | bash`). Directory tracking for relative
+`bash -c`), `env -S` or an alias. Directory tracking for relative
 cache targets misses a command word taken from a variable (`$X /etc`) and a function or alias defined in an earlier
 command. Repos that track their own `.claude/settings.json` with `rm`/`mkdir` ask rules keep prompting.
 
@@ -94,26 +94,36 @@ Hidden commands and changed variables (2026-12-03, dotfiles#51):
   `function f`) or a `case` on, every `rm`, `rmdir` or `mv` asks: a body runs later with values and a
   directory not tracked here, and an arm's command follows its pattern word. A `mkdir` asks only where a
   header or pattern hides it (`f() { mkdir`, `x) mkdir`).
-- **Heredocs** (dotfiles#55). A heredoc body is data and is dropped before the check (a body fed to a shell,
-  `bash <<EOF`, stays and is checked as commands). One pass over the command follows quotes and expansions, so
-  `<<WORD` starts a body only where bash starts one: not in a here-string (`<<<`), quotes, a comment, `$(( ))`,
-  `$[ ]` or `${ }`. Several heredocs on one line are read in order. A body ends only at a line that is the word
-  alone (after leading tabs for `<<-`). A body without its closing line ends the search: bash reads it to the
-  end, and the rest is checked as commands. In the cases below the scan and bash could disagree on where a body
-  starts or ends, so the command asks, since real commands could otherwise pass as body text: a quote or
-  expansion that never closes (bash reads a `'` inside `"${x:-...}"` as a quote, shlex does not), `<<` in an
-  array assignment (`a=(x <<EOF`), a delimiter that is not a plain word (`<<EOF-1`, `<<\E`), a closing line with
-  extra blanks, a heredoc whose `$( )`, `( )` or backticks close on its own line, a newline inside a `$( )`
-  opened after the `<<` on its line (bash reads the substitution to its end first), a `#` right after a `)` (a
-  comment after `( )`, part of the word after `$( )`), a comment in backticks that holds a backtick, a closing
-  line that joining backslash-newline in an unquoted body would form or break (`E\`, newline, `OF`), or `<<`
-  inside an array subscript (`a[1<<2 ]=x`). The scan is not shown to match bash beyond these cases; gaps found
-  in review are tracked in dotfiles#57.
-- **Comments.** A `#` starts a comment only at the start of a word, as in bash: at the start of the command or
-  after an unescaped blank, newline or one of `;&|()<>`. `$(true)#`, `\ #` and `a\`-newline-`#` are words, not
-  comments. Where this pass cannot tell where a comment ends, the comment is still dropped and the command asks:
-  a `#` right after a `)`, a comment that holds a backtick, and any comment after a `$( )` or backticks opened
-  inside double quotes (bash reads quotes and comments afresh in there).
+- **Heredocs** (dotfiles#55). A heredoc body is data and is dropped before the check. A body that may be fed to a
+  shell stays and is checked as commands, and no variable is trusted in that command, since the other shell neither
+  sees this one's unexported values nor sets values here (dotfiles#57). Bodies count as fed when a shell name stands
+  anywhere in the command outside the bodies, quotes and backslash-newlines removed (`bash <<EOF`, `(bash) <<EOF`,
+  `cat <<EOF | bash`, `{ cat <<EOF`...`} | bash`, `exec <<EOF`...`bash`, a fifo read by `bash`, `"bash"`, `b''ash`,
+  `$'bash'`, `ksh`), or when `.` or `source` is a command word in it: checks for each shape kept missing the next one.
+  So writing a script with a heredoc and running it in the same command (`cat > f <<EOF`...`EOF`, `bash f`) asks;
+  write it and run it in two commands to avoid the prompt. A command with fed bodies is checked with them kept, with
+  every body dropped, and each fed body on its own, so quotes in a kept body cannot pair with quotes outside it and
+  hide a command. One pass over the command follows quotes and expansions, so `<<WORD` starts a body only where bash
+  starts one: not in a here-string (`<<<`), quotes, a comment, `$(( ))`, `$[ ]` or `${ }`. Several heredocs on one
+  line are read in order. A body ends only at a line that is the word alone (after leading tabs for `<<-`). A body
+  without its closing line ends the search: bash reads it to the end, and the rest is checked as commands. In the
+  cases below the scan and bash could disagree on where a body starts or ends, so the command asks, since real
+  commands could otherwise pass as body text: a quote or expansion that never closes (bash reads a `'` inside
+  `"${x:-...}"` as a quote, shlex does not), `<<` in an array assignment (`a=(x <<EOF`) or a newline inside one while
+  a heredoc is pending (`cat <<EOF; a=(1`, newline), a delimiter that is not a plain word (`<<EOF-1`, `<<\E`), a
+  closing line with extra blanks, a heredoc whose `$( )`, `( )` or backticks close on its own line, a newline inside a
+  `$( )` opened after the `<<` on its line (bash reads the substitution to its end first), a `#` right after a `)` (a
+  comment after `( )`, part of the word after `$( )`), a comment in backticks that holds a backtick, a closing line
+  that joining backslash-newline in an unquoted body would form or break (`E\`, newline, `OF`), or `<<` inside an
+  array subscript (`a[1<<2 ]=x`). The scan is not shown to match bash beyond these cases; gaps found in review are
+  tracked in dotfiles#57.
+- **Comments.** A `#` starts a comment only at the start of a word, as in bash: at the start of the command or after
+  an unescaped blank, newline or one of `;&|()<>`. `$(true)#`, `\ #` and `a\`-newline-`#` are words, not comments. A
+  comment ends at its newline even when a backslash ends the comment, so the next line runs; outside a comment a
+  backslash-newline before a `#` is joined first, so in `a \`-newline-`#` the `#` starts a comment (dotfiles#57).
+  Where this pass cannot tell where a comment ends, the comment is still dropped and the command asks: a `#` right
+  after a `)`, a comment that holds a backtick, and any comment after a `$( )` or backticks opened inside double
+  quotes (bash reads quotes and comments afresh in there).
 - **`exec` and `coproc`** are wrappers, also in the form `coproc NAME (rm ...)`.
 - **Variables.** A `NAME=value` segment is trusted only when bash surely runs it, in this shell, before the
   segments after it (dotfiles#55), and nothing else in the command may change the name:

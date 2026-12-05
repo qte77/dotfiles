@@ -69,6 +69,8 @@ def inside_roots(path: str, roots: tuple[str, ...] = ROOTS) -> bool:
 # A delimiter read here is a plain word, bare or in one pair of quotes, ending at a blank, an operator or the line end.
 HEREDOC_START = re.compile(r"<<(-?)[ \t]*(['\"]?)(\w+)\2(?=[ \t\n;&|<>)]|$)")
 SHELLS = {"bash", "sh", "zsh", "dash"}
+# Reason (dotfiles#57): any shell, not only the ones the hook checks `-c` text for, runs a heredoc it is fed.
+FEED_SHELLS = SHELLS | {"ksh", "mksh", "ash", "yash", "posh", "fish", "csh", "tcsh"}
 # Openers of quotes and expansions, longest first, with their closers and kinds. Only in "code" (the top level,
 # $( ), ( ) and backticks) does `<<` start a heredoc and a newline end the line its bodies follow.
 NESTED = (("$((", "))", "arith"), ("$(", ")", "code"), ("$[", "]", "arith"), ("${", "}", "param"),
@@ -185,6 +187,7 @@ def heredocs(command: str) -> tuple[list[Heredoc], bool]:
     found: list[Heredoc] = []
     pending: list[Pending] = []
     stack: list[tuple[str, str]] = []
+    comments: list[int] = [-1]  # the newline that ended the last comment
     i, n = 0, len(command)
     while i < n:
         kind, ch = (stack[-1] if stack else TOP)[1], command[i]
@@ -192,6 +195,10 @@ def heredocs(command: str) -> tuple[list[Heredoc], bool]:
             i += 2
             continue
         code = kind == "code"
+        # Reason (dotfiles#57 item 5): bash's reading of a heredoc whose body starts inside a multi-line `a=( )` is
+        # irregular, so the scan does not guess.
+        if kind == "array" and ch == "\n" and pending:
+            return found, False
         if code and ch == "\n" and pending:
             # Reason: bash reads a `$( )` opened after the `<<` to its end before it starts the body.
             if any(doc[3] < len(stack) for doc in pending):
@@ -204,15 +211,17 @@ def heredocs(command: str) -> tuple[list[Heredoc], bool]:
                 break
             i, pending = end, []
             continue
-        i = scan_step(command, i, kind, stack, pending)
+        i = scan_step(command, i, kind, stack, pending, comments)
         if i < 0:
             return found, False
     return found, not stack
 
 
-def scan_step(command: str, i: int, kind: str, stack: list[tuple[str, str]], pending: list[Pending]) -> int:
+def scan_step(command: str, i: int, kind: str, stack: list[tuple[str, str]], pending: list[Pending],
+              comments: list[int]) -> int:
     """For heredocs(): step over the quote, comment, `<<` or expansion at i, adding a heredoc that opens there to
-    pending; return the index after it, or -1 where the scan and bash could disagree."""
+    pending and noting where a comment ends in comments; return the index after it, or -1 where the scan and bash
+    could disagree."""
     ch, code = command[i], kind == "code"
     if kind == "array" and command.startswith("<<", i):
         return -1
@@ -222,7 +231,8 @@ def scan_step(command: str, i: int, kind: str, stack: list[tuple[str, str]], pen
             return closing(command, i + 1, "'", escapes=command[i - 1:i] == "$") + 1
         except ValueError:
             return -1
-    if code and ch == "#" and (end := comment_end(command, i, stack)) is not None:
+    if code and ch == "#" and (end := comment_end(command, i, stack, comments[-1])) is not None:
+        comments.append(end)
         return end
     if code and command.startswith("<<", i):
         return open_heredoc(command, i, len(stack), pending)
@@ -236,27 +246,36 @@ def line_end(text: str, i: int) -> int:
     return len(text) if newline < 0 else newline
 
 
-def word_start(text: str, i: int) -> bool | None:
+def word_start(text: str, i: int, comment_newline: int = -1) -> bool | None:
     """Whether a word starts at i, so a '#' there starts a comment: at the start of the text, or after a metacharacter
     that no backslash escapes. None after a ')': it ends a word when it closes `( )`, not when it closes `$( )`.
 
     Reason (#56 review): `$(true)#`, `\\ #` and `a\\<newline>#` are each one word in bash, not a comment.
+    Reason (dotfiles#57): bash joins a backslash-newline before it reads words, so the character before the pair
+    decides: in `a \\<newline>#` the '#' starts a comment. A backslash that ends a comment is comment text, so the
+    newline after it (comment_newline, the newline that ended the last comment) is a plain newline.
     """
-    if i == 0:
-        return True
-    j = i - 1
-    while j > 0 and text[j - 1] == "\\":
-        j -= 1
-    if (i - 1 - j) % 2 or text[i - 1] not in " \t\n;&|()<>":
-        return False
-    return None if text[i - 1] == ")" else True
+    while i > 0:
+        if i - 1 == comment_newline:
+            return True
+        j = i - 1
+        while j > 0 and text[j - 1] == "\\":
+            j -= 1
+        escaped = (i - 1 - j) % 2
+        if escaped and text[i - 1] == "\n":
+            i -= 2
+            continue
+        if escaped or text[i - 1] not in " \t\n;&|()<>":
+            return False
+        return None if text[i - 1] == ")" else True
+    return True
 
 
-def comment_end(command: str, i: int, stack: list[tuple[str, str]]) -> int | None:
+def comment_end(command: str, i: int, stack: list[tuple[str, str]], comment_newline: int) -> int | None:
     """For heredocs(): the end of the comment that starts at the '#' at i, None when it starts none, or -1 when the
     scan cannot tell (see word_start) or the comment is in backticks and holds a backtick (bash ends the backtick
     text there first)."""
-    start = word_start(command, i)
+    start = word_start(command, i, comment_newline)
     if start is False:
         return None
     end = line_end(command, i)
@@ -277,14 +296,29 @@ def open_heredoc(command: str, i: int, depth: int, pending: list[Pending]) -> in
     return match.end()
 
 
-def strip_heredocs(command: str, docs: list[Heredoc]) -> str:
-    """Drop heredoc bodies (data, often with stray quotes), except bodies fed to a shell, which are commands."""
+def fed_to_shell(outside: str) -> bool:
+    """Whether the heredocs of a command may be fed to a shell, which runs their bodies as commands; outside is the
+    command with every body dropped.
+
+    Reason (dotfiles#57 item 10): bash attaches a heredoc to the whole command around it, and a shell can read it in
+    many shapes: in a group, a subshell or a loop, after the `<<`, behind quotes (`"bash"`, `b''ash`, `$'bash'`), on
+    a line joined by a backslash, at the end of a pipeline continued after the body, after `exec <<EOF`. Rules for
+    each shape kept missing the next one, so a shell name anywhere outside the bodies counts, and so does `.` or
+    `source` as a command word. This errs towards checking a body that is only data.
+    """
+    line = unquote(outside)
+    if re.search(r"(^|[\n;&|({!]|\b(then|do|else|elif|time|command|builtin)\b)\s*(\.|source)\s", line):
+        return True
+    return any(os.path.basename(t) in FEED_SHELLS for t in re.split(r"[\s(){};&|<>]+", line))
+
+
+def strip_heredocs(command: str, docs: list[Heredoc], keep: list[Heredoc]) -> str:
+    """Drop heredoc bodies (data, often with stray quotes), except those in keep."""
     out, last = [], 0
-    for op, start, _, close_end, _ in docs:
-        line = command[command.rfind("\n", 0, op) + 1:op]
-        if not any(os.path.basename(w) in SHELLS for w in line.split()):
-            out.append(command[last:start])
-            last = close_end
+    for doc in docs:
+        if doc not in keep:
+            out.append(command[last:doc[1]])
+            last = doc[3]
     return "".join(out) + command[last:]
 
 
@@ -300,17 +334,24 @@ def strip_comments(command: str) -> tuple[str, bool]:
     """
     out, quote, unsure, i, n = [], "", False, 0, len(command)
     nested = False  # a `$(` or backtick was seen inside double quotes
+    comment_newline = -1  # the newline that ended the last comment
     while i < n:
         ch = command[i]
+        # Reason (dotfiles#57 item 1): bash joins backslash-newline continuations before splitting words, but not
+        # inside a comment: a comment ends at its newline even after a backslash, so the next line runs. Joining here,
+        # where a comment is skipped whole, keeps that.
+        if command.startswith("\\\n", i):
+            i += 2
+            continue
         if ch == "\\" and quote != "'" and i + 1 < n:
             out.append(command[i:i + 2])
             i += 2
             continue
-        if ch == "#" and (nested or not quote) and (start := word_start(command, i)) is not False:
+        if ch == "#" and (nested or not quote) and (start := word_start(command, i, comment_newline)) is not False:
             end = line_end(command, i)
             unsure = unsure or nested or start is None or "`" in command[i:end]
             if not quote:
-                i = end
+                i = comment_newline = end
                 continue
         nested = nested or (quote == '"' and (ch == "`" or command.startswith("$(", i)))
         if ch in "'\"" and quote in ("", ch):
@@ -835,10 +876,12 @@ def untracked_directory(parsed: list[list[str]], command: str) -> bool:
                 or any(w != "cd" and w.replace("$", "") == "cd" for w in (ws[0].lstrip("({") for ws in parsed)))
 
 
-def segment_reasons(parsed: list[list[str]], ops: list[str], command: str, cwd: str | None) -> list[str]:
-    """Walk the segments in order, tracking literal assignments, cd and symlink creation; collect ask reasons."""
+def segment_reasons(parsed: list[list[str]], ops: list[str], command: str, cwd: str | None,
+                    fed: bool = False) -> list[str]:
+    """Walk the segments in order, tracking literal assignments, cd and symlink creation; collect ask reasons.
+    fed: a heredoc body fed to a shell is part of the text, so no variable is trusted (see strip_heredocs)."""
     env: dict[str, str] = {}
-    unknown = unknown_names(parsed, command)
+    unknown = None if fed else unknown_names(parsed, command)
     scopes = assignment_scopes(parsed, ops)
     expiry: dict[str, int] = {}  # name -> index of the first segment where its recorded value no longer holds
     reasons = []
@@ -893,9 +936,31 @@ def analyze(command: str, cwd: str | None, depth: int = 0) -> list[str]:
     # otherwise, so only its substitutions are checked.
     docs, closed = heredocs(command)
     active_bodies = [command[start:end] for _, start, end, _, quoted in docs if not quoted]
-    command = strip_heredocs(command, docs)
-    # Reason: bash joins backslash-newline continuations before splitting words; do the same.
-    command, comment_unsure = strip_comments(command.replace("\\\n", ""))
+    fed = docs if docs and fed_to_shell(strip_heredocs(command, docs, [])) else []
+    # Reason (dotfiles#57 item 2): a body fed to a shell is commands, so it stays in the text; it runs in another
+    # shell, so its assignments do not reach this one and this shell's unexported values do not reach it, and no
+    # variable is trusted in that walk.
+    reasons = walk(strip_heredocs(command, docs, fed), cwd, depth, bool(fed))
+    if fed:
+        # Reason (#57 review): a kept body's quotes can pair with quotes outside it and hide commands between them,
+        # so the text is also walked with every body dropped, and each fed body is checked on its own.
+        reasons += walk(strip_heredocs(command, docs, []), cwd, depth, False)
+        for _, start, end, _, _ in fed:
+            reasons += analyze(command[start:end], None, depth + 1)
+    if not closed:
+        reasons.append(UNREAD)
+    for body in active_bodies:
+        reasons += substitution_reasons(body, True, depth)
+    return reasons
+
+
+UNREAD = "a quote, expansion, comment or heredoc could not be read as bash reads it; the command was not checked"
+
+
+def walk(command: str, cwd: str | None, depth: int, fed: bool) -> list[str]:
+    """Collect ask and deny reasons for a command text whose heredoc bodies are dropped or kept; fed: no variable is
+    trusted."""
+    command, comment_unsure = strip_comments(command)
     # Reason: shlex splits "2>&1" on '&' into a fake operator and operand; fd duplications and /dev/null
     # redirects never name a target, so remove them before lexing.
     command = FD_REDIRECT.sub(" ", command)
@@ -909,13 +974,10 @@ def analyze(command: str, cwd: str | None, depth: int = 0) -> list[str]:
         # cannot split, so an unparseable command that names one always asks.
         reasons = ["command could not be parsed"]
     else:
-        reasons = segment_reasons(*split, command, cwd)
-    if not closed or comment_unsure:
-        reasons.append("a quote, expansion, comment or heredoc could not be read as bash reads it; the command was not "
-                       "checked")
-    for text, literal in [(command, False), *((body, True) for body in active_bodies)]:
-        reasons += substitution_reasons(text, literal, depth)
-    return reasons
+        reasons = segment_reasons(*split, command, cwd, fed)
+    if comment_unsure:
+        reasons.append(UNREAD)
+    return reasons + substitution_reasons(command, False, depth)
 
 
 def substitution_reasons(text: str, literal: bool, depth: int) -> list[str]:

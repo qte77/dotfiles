@@ -499,6 +499,51 @@ check ask "X=/tmp/x; Y=X; printf -v \$Y /etc; rm -rf \$X/a" /tmp
 check ask "X=/tmp/x; Y=X; read \$Y <<< /etc; rm -rf \$X/a" /tmp
 check ask "X=/tmp/x; Y=X; export \$Y=/etc; rm -rf \$X/a" /tmp
 check pass "X=/tmp/x; printf '%s' \"\$X\"; rm -rf \$X/a" /tmp
+# --- dotfiles#57: forms bash runs differently from the parse (each ask row run in bash 5.2.21 with echo standing in
+# for rm, except ksh, which is not installed here; item 5's rm line is heredoc text in bash, so that row asks only
+# because the scan does not guess)
+# 1: a comment ends at its newline even after a backslash, so the next line runs
+check ask "echo hi # c \\${nl}rm -rf /workspaces/q" /tmp
+check ask "echo a \\${nl}# <<EOF${nl}rm -rf /workspaces/q${nl}EOF" /tmp
+check pass "echo a \\${nl}b; rm -rf /tmp/x/a" /tmp
+# a backslash that ends a comment is comment text: the newline after it still ends the comment
+check ask "echo hi # c\\${nl}# <<EOF${nl}rm -rf /workspaces/q${nl}EOF" /tmp
+check ask "echo hi # c\\${nl}# it's${nl}rm -rf /workspaces/q${nl}echo \\'" /tmp
+# 2: an assignment in a body fed to a shell is made in that shell, not in this one
+check ask "bash <<'EOF'${nl}D=/tmp/x${nl}EOF${nl}rm -rf \$D/workspaces/q" /tmp
+check deny "bash <<'EOF'${nl}rm -rf x${nl}EOF" /tmp
+check ask "bash <<EOF${nl}D=/tmp/x${nl}rm -rf \$D/y${nl}EOF" /tmp
+check ask "D=/tmp/x; bash <<'EOF'${nl}rm -rf \$D/y${nl}EOF" /tmp
+# a relative target set inside the body is still denied: the body is also checked on its own
+check deny "bash <<'EOF'${nl}D=x${nl}rm -rf \$D/y${nl}EOF" /tmp
+# quotes in a kept body cannot pair with quotes outside it, or across bodies, to hide a command
+check ask "cat > /tmp/x/a <<EOF && bash /tmp/x/a${nl}it's${nl}EOF${nl}rm -rf /workspaces/q${nl}cat > /tmp/x/b <<EOF && bash /tmp/x/b${nl}it's${nl}EOF" /tmp
+check ask "bash <<'EOF'${nl}echo '${nl}EOF${nl}rm -rf /workspaces/q${nl}echo \\'" /tmp
+check ask "bash <<'EOF'${nl}echo '${nl}EOF${nl}bash <<'EOF'${nl}rm -rf /workspaces/q${nl}echo '${nl}EOF" /tmp
+# 5: a newline inside an array assignment while a heredoc is pending
+check ask "cat <<EOF; a=(1${nl}EOF${nl}2)${nl}rm -rf /workspaces/q${nl}EOF" /tmp
+# 10: a heredoc fed to a shell in forms other than a plain shell name before the <<
+for feed in "(bash) <<EOF" "{ bash; } <<EOF" "<<EOF bash" "\"bash\" <<EOF" ". /dev/stdin <<EOF" "bash \\${nl}<<EOF" \
+    "'bash' <<EOF" "b''ash <<EOF" "\$'bash' <<EOF" "ksh <<EOF" "source /dev/stdin <<EOF"; do
+  check ask "$feed${nl}rm -rf /workspaces/q${nl}EOF" /tmp
+done
+check pass "cat > /tmp/x/f <<EOF${nl}rm -rf /workspaces/q${nl}EOF" /tmp
+check pass "find . -name f; cat > /tmp/x/f <<EOF${nl}rm -rf /workspaces/q${nl}EOF" /tmp
+check ask "cat <<EOF | bash${nl}rm -rf /workspaces/q${nl}EOF" /tmp
+check ask "cat <<EOF |${nl}rm -rf /workspaces/q${nl}EOF${nl}bash" /tmp
+check ask "(${nl}bash${nl}) <<EOF${nl}rm -rf /workspaces/q${nl}EOF" /tmp
+# a shell anywhere outside the bodies counts: rules for each shape kept missing the next one
+q="rm -rf /workspaces/q"
+for fed in "cat <<EOF |&${nl}$q${nl}EOF${nl}bash" "cat <<EOF |${nl}$q${nl}EOF${nl}# c${nl}bash" \
+    "cat <<EOF \\${nl}|${nl}$q${nl}EOF${nl}bash" "cat <<EOF |${nl}$q${nl}EOF${nl}${nl}bash" \
+    "(${nl}bash${nl}true) <<EOF${nl}$q${nl}EOF" "for i in 1; do bash${nl}true; done <<EOF${nl}$q${nl}EOF" \
+    "cat <<EOF | {${nl}$q${nl}EOF${nl}bash${nl}}" "{ cat <<EOF${nl}$q${nl}EOF${nl}} | bash" \
+    "exec <<EOF${nl}$q${nl}EOF${nl}bash" "cat <<EOF | while read l; do${nl}$q${nl}EOF${nl}bash -c \"\$l\"; done" \
+    "mkfifo /tmp/x/p; bash < /tmp/x/p &${nl}cat > /tmp/x/p <<EOF${nl}$q${nl}EOF${nl}wait"; do
+  check ask "$fed" /tmp
+done
+# the cost: a script written and run in one command asks; written and run in two commands it passes
+check ask "cat > /tmp/x/f <<EOF${nl}$q${nl}EOF${nl}bash /tmp/x/f" /tmp
 # a long word stays fast (the hook timeout is 30 s)
 long=$(head -c 100000 /dev/zero | tr '\0' a)
 t0=$SECONDS
