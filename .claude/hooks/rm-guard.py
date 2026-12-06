@@ -36,6 +36,10 @@ WRAPPERS = {"command", "builtin", "nice", "nohup", "time", "timeout", "stdbuf", 
             "exec", "coproc"}
 KEYWORDS = {"if", "then", "else", "elif", "do", "while", "until", "!"}
 WRAPPER_ARG = re.compile(r"^[+-]?\d+(\.\d+)?[smhd]?$")
+# Reason (dotfiles#61 P1): bash takes a redirect anywhere in a simple command, also before the command name
+# (`2>/tmp/e rm ...`, `< f trap ...`), so command_word() skips it; a bare operator (`2> f`) also takes the next word.
+# A `<(` or `>(` is a process substitution, not a redirect.
+REDIRECT_WORD = re.compile(r"(?:\d+|\{\w+\})?(?:<<<|<<-?|>>|<>|>\||&>>?|[<>]&?)(?!\()")
 FD_REDIRECT = re.compile(r"(?<![\w/&|>])(?:\d*>>?&\d+-?|&>>?\s*/dev/null|\d*>>?\s*/dev/null)(?![\w/])")
 NULL_REDIRECT = re.compile(r"^\d*>>?(/dev/null|&\d)$")
 UNSAFE = re.compile(r"[$`~{}()<>*?\[\]]")
@@ -422,7 +426,8 @@ def protect_operators(command: str) -> str:
         else:
             if ch in "'\"":
                 quote = ch
-            out.append(ch)
+            # Reason (dotfiles#61 P1): `>|` is the clobbering redirect, not a pipe.
+            out.append(PROTECT[ch] if ch == "|" and out and out[-1] == ">" else ch)
         i += 1
     return "".join(out)
 
@@ -582,14 +587,47 @@ ASSIGN = re.compile(r"^([A-Za-z_]\w*)=(.*)$", re.S)
 FORGOTTEN = "\x00"
 
 
+BRACE_NAME = re.compile(r"\$\{(!?)#?(\w+)")
+
+
 def expand(target: str, env: dict[str, str]) -> str:
     """Substitute $NAME / ${NAME} set literally earlier in the same command; unknown names stay and later ask."""
     target = VAR_REF.sub(lambda m: env.get(m.group(1) or m.group(2), m.group(0)), target)
     # Reason (dotfiles#57 item 9): another ${ } form (`${D:-q}`, `${D%x}`, `${D[0]}`, `${D@Q}`) of a name this command
     # assigns, or an indirect `${!x}`, is not resolved here, so it gets the marker for a forgotten value; otherwise a
     # value holding '..' would pass the literal-prefix rule for mkdir. A name the command never assigns keeps that rule.
-    return re.sub(r"\$\{(!?)#?(\w+)[^}]*\}", lambda m: FORGOTTEN if m.group(1) or m.group(2) in env else m.group(0),
-                  target)
+    # Reason (dotfiles#61 N7): one left-to-right pass; a regex with [^}]* rescans to the end for each unclosed `${`.
+    out, done = [], 0
+    for m in BRACE_NAME.finditer(target):
+        if m.start() < done:
+            continue
+        close = target.find("}", m.end())
+        if close < 0:
+            break
+        out += [target[done:m.start()], FORGOTTEN if m.group(1) or m.group(2) in env else target[m.start():close + 1]]
+        done = close + 1
+    return "".join(out) + target[done:]
+
+
+def indirect_default(command: str) -> bool:
+    """True for `${!x:=...}`, `${!x=...}` or `${!x[0]:=...}`, which assign through the name another variable holds.
+
+    Reason (dotfiles#61 N7): one pass; the first ] after a subscript is found once and reused, so a run of unclosed
+    `${!a[` stays linear.
+    """
+    close = -1
+    for m in re.finditer(r"\$\{!\w+(\[)?", command):
+        end = m.end()
+        if m.group(1):
+            if close < end:
+                close = command.find("]", end)
+                close = len(command) if close < 0 else close
+            if close == len(command):
+                continue
+            end = close + 1
+        if command.startswith(("=", ":="), end):
+            return True
+    return False
 
 
 def plain_assignment(words: list[str]) -> bool:
@@ -694,7 +732,11 @@ def arithmetic(command: str) -> list[str]:
 SHELL_SET = {"_", "PWD", "OLDPWD", "REPLY", "BASH_REMATCH", "MAPFILE", "OPTARG", "OPTIND", "COPROC", "RANDOM",
              "SRANDOM", "SECONDS", "LINENO", "PIPESTATUS", "BASH_COMMAND", "BASHPID", "BASH_SUBSHELL", "EPOCHSECONDS",
              "EPOCHREALTIME", "HISTCMD", "FUNCNAME", "BASH_SOURCE", "BASH_LINENO", "BASH_ARGC", "BASH_ARGV",
-             "DIRSTACK", "COLUMNS", "LINES"}
+             "DIRSTACK", "COLUMNS", "LINES",
+             # Reason (dotfiles#61 N6): bash refuses an assignment to the read-only ones (UID ... BASH_VERSINFO),
+             # ignores one to GROUPS and sets COPROC_PID itself when a coproc starts, so a value set in the command
+             # is not the value the next command sees.
+             "GROUPS", "UID", "EUID", "PPID", "BASHOPTS", "SHELLOPTS", "BASH_VERSINFO", "COPROC_PID"}
 
 
 def effective_command(cmd: str, heads: dict[str, set[str]]) -> str | None:
@@ -751,7 +793,7 @@ def unknown_names(parsed: list[list[str]], command: str) -> set[str] | None:
     descriptor write changes this one; and bash changes the names in SHELL_SET itself.
     """
     bodies = substitutions(command)
-    if bodies is None or re.search(r"\$\{!\w+(?:\[[^\]]*\])?:?=", command):
+    if bodies is None or indirect_default(command):
         return None
     # Only text bash evaluates as code is searched for writes, never plain arguments (`python3 -c "d=1"`).
     texts = bodies + construct_bodies(command) + arithmetic(command)
@@ -820,6 +862,10 @@ def command_word(words: list[str]) -> tuple[str, list[str], bool, bool]:
     words = list(words)
     via_xargs = saw_wrapper = False
     while words:
+        if redirect := REDIRECT_WORD.match(words[0].lstrip("(")):
+            bare = redirect.end() == len(words[0].lstrip("("))
+            words = words[2:] if bare else words[1:]
+            continue
         word = words[0].lstrip("({")
         if word and not (word in WRAPPERS or word in KEYWORDS or "=" in word
                          or word.startswith("-") or WRAPPER_ARG.match(word)):
@@ -862,7 +908,8 @@ def check_mkdir(target: str) -> str | None:
         return f"mkdir target '{target}' contains '..'"
     if UNSAFE.search(target):
         # Reason (dotfiles#57 item 9): a default or pattern word holding '..' (`${E:-..}`) reaches past the prefix.
-        if re.search(r"\$\{[^}]*\.\.", target):
+        # Linear (dotfiles#61 N7): a ${ } runs to the next }, so each }-delimited chunk is checked after its first ${.
+        if any(".." in chunk.partition("${")[2] for chunk in target.split("}")):
             return f"mkdir target '{target}' has '..' inside a ${{ }} expansion"
         # Reason: loop variables ("for r in ...; mkdir -p /workspaces/x/$r-src") cannot be resolved statically;
         # creation is harmless when the literal part before the first expansion already sits inside a root.

@@ -167,6 +167,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- `.claude/hooks/rm-guard.py` (#61, from the review of #60). Each case below has a test row in `rm-guard-test.sh`:
+  - A redirect before the command word (`2>/tmp/e rm -rf /workspaces/q`, `< f mv ...`, `>|f rm ...`, `&>f rm ...`,
+    `{fd}>f rm ...`, `2> f rm ...`) hid the command, which bash still runs, so it passed; the command after it is
+    now checked, also for `trap` and `eval` after such a redirect.
+  - The `${ }` scans in `expand`, the `mkdir` `..` check and the `${!x:=}` check are linear; a long run of unclosed
+    `${` took 23 to 92 seconds at 240,000 to 300,000 characters.
+  - `UID`, `EUID`, `PPID`, `BASHOPTS`, `SHELLOPTS` and `BASH_VERSINFO` (read-only, so bash refuses the
+    assignment), `GROUPS` (bash ignores it) and `COPROC_PID` (bash sets it when a coproc starts) are never trusted.
+  - `rm-guard.md` now lists the known gaps from #61 that this change leaves open, with pass rows that mark them.
 - `.claude/hooks/rm-guard.py` (#57, items 3, 4, 6 to 9 and 11): writes to a tracked variable that the segment walk
   did not see. Each case below has a test row in `rm-guard-test.sh`, and each ask row was run in bash:
   - A `trap` for any condition but `EXIT` (it may run between segments), `${!x:=}`, and `eval` spelled `$'eval'` or

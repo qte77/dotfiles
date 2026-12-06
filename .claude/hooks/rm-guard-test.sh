@@ -644,6 +644,63 @@ check ask "trap -- ':;D=/workspaces/q' INT; D=/tmp/x; rm -rf \$D/y" /tmp
 # plain arguments are not shell code: an assignment or (( )) in them writes nothing
 check pass "D=/tmp/x; python3 -c 'import sys;D=1'; rm -rf \$D/y" /tmp
 check pass "D=/tmp/x; sed -i 's/(a) <= 8/((a) ?? 0) <= 8/' f; rm -rf \$D/y" /tmp
+# --- dotfiles#61 (the #60 review): P1 a redirect before the command word, more rows for #57, known gaps
+# P1: bash takes a redirect anywhere in a simple command, also before the command name
+check ask "2>/tmp/x/err rm -rf /workspaces/q" /tmp
+check ask "2> /tmp/x/err rm -rf /workspaces/q" /tmp
+check ask "</etc/hostname rm -rf /workspaces/q" /tmp
+check ask "< /dev/null rm -rf /workspaces/q" /tmp
+check ask ">/tmp/x/o mv /workspaces/a /tmp/b" /tmp
+check ask "2>>/tmp/x/o mv /workspaces/q /tmp/x/q" /tmp
+check ask "&>/tmp/x/o rm -rf /workspaces/q" /tmp
+check ask ">|/tmp/x/o rm -rf /workspaces/q" /tmp
+check ask "3<>/tmp/x/o rm -rf /workspaces/q" /tmp
+check ask "{fd}>/tmp/x/o rm -rf /workspaces/q" /tmp
+check ask "<<<x rm -rf /workspaces/q" /tmp
+check ask "D=/tmp/x >/tmp/x/o rm -rf /workspaces/q" /tmp
+check ask "nohup >/tmp/x/o rm -rf /workspaces/q" /tmp
+check ask "</etc/hostname trap ':;D=/workspaces/q' DEBUG; D=/tmp/x; rm -rf \$D/y" /tmp
+check ask "D=/tmp/x; N=D; 2>/tmp/x/e eval \${N}=/workspaces/q; rm -rf \$D/y" /tmp
+check deny "2>/tmp/x/err rm -rf r131" /tmp
+check pass "2>/tmp/x/err rm -rf /tmp/x/y" /tmp
+check pass ">/tmp/x/o echo hi" /tmp
+# 7, more forms: clustered options, source and trap held in a variable, a wrapper before it, a quoted -v name
+check pass "G='gh api'; D=/tmp/x; \$G repos; rm -rf \$D/y" /tmp
+check ask "D=/tmp/x; read -raD <<< /workspaces/q; rm -rf \$D/y" /tmp
+check ask "D=/tmp/x; C=source; \$C /tmp/x/f; rm -rf \$D/y" /tmp
+check ask "D=/tmp/x; C=trap; \$C ':;D=/workspaces/q' DEBUG; rm -rf \$D/y" /tmp
+check ask "D=/tmp/x; C=eval; command \$C D=/workspaces/q; rm -rf \$D/y" /tmp
+check ask "D=/tmp/x; printf -v\"D\" %s /workspaces/q; rm -rf \$D/y" /tmp
+# 4, 11 and 3, more forms
+check ask "D=; x=(D); : \${!x[0]:=/workspaces/q}; rm -rf /tmp/zz\$D" /tmp
+check ask "D=1; ((--D)); rm -rf /tmp/x/\$D" /tmp
+check ask "trap ':;D=/workspaces/q' debug; D=/tmp/x; rm -rf \$D/y" /tmp
+check pass "D=/tmp/x; trap -p DEBUG; rm -rf \$D/y" /tmp
+# 8: more names the shell sets, and names whose assignment bash ignores or refuses
+check ask "OLDPWD=/tmp/x; cd /tmp; rm -rf \$OLDPWD/y" /tmp
+check ask "MAPFILE=/tmp/x; mapfile <<< /workspaces/q; rm -rf \$MAPFILE/y" /tmp
+check ask "OPTARG=/tmp/x; getopts a: o -a /workspaces/q; rm -rf \$OPTARG/y" /tmp
+check ask "GROUPS=/tmp/x; rm -rf \$GROUPS/y" /tmp
+check ask "UID=/tmp/x; rm -rf \$UID/y" /tmp
+check ask "PPID=/tmp/x; rm -rf \$PPID/y" /tmp
+check ask "EUID=/tmp/x; rm -rf \$EUID/y" /tmp
+check ask "BASHOPTS=/tmp/x; rm -rf \$BASHOPTS/y" /tmp
+check ask "SHELLOPTS=/tmp/x; rm -rf \$SHELLOPTS/y" /tmp
+check ask "BASH_VERSINFO=/tmp/x; rm -rf \$BASH_VERSINFO/y" /tmp
+check ask "COPROC_PID=/tmp/x; coproc true; rm -rf /tmp/x/\$COPROC_PID" /tmp
+check pass "echo a \\>|rm -rf /tmp/x/y" /tmp
+check ask "echo a \\>|rm -rf /workspaces/q" /tmp
+# known gaps (#61 N1 to N6, listed in rm-guard.md): these pass today although bash runs a target other than the one
+# checked; a fix turns each row to ask (or deny)
+check pass "echo \${x:-\\}; D=/tmp/x; }; rm -rf \$D/y" /tmp
+check pass "D=/tmp/x; N=D; C=true; C=export; \$C \${N}=/workspaces/q; rm -rf \$D/y" /tmp
+check pass "D=/tmp/x; wait -npD; rm -rf \$D/workspaces/q" /tmp
+check pass "D=x; a[D=1000]=1; rm -rf /tmp/claude-\$D" /tmp
+check pass "D=/tmp/x; (( ((1))+(D=1) )); rm -rf \$D/workspaces/q" /tmp
+check pass "D=/tmp/x; a=(1); unset 'a[(D=1)]'; rm -rf \$D/workspaces/q" /tmp
+check pass "read D <<< ..; mkdir -p /tmp/x/\${D%x}/q" /tmp
+check pass "mkdir -p /tmp/x/.\${E:-.}/q" /tmp
+check pass "D=; : <<EOF${nl}\${D:=/../workspaces/q}${nl}EOF${nl}rm -rf /tmp/x\$D" /tmp
 # nested fed heredocs stay fast: each distinct text is checked once per command
 nest="$q"
 for d in 9 8 7 6 5 4 3 2 1 0; do nest="bash <<E$d${nl}\$($nest${nl})${nl}E$d"; done
@@ -664,6 +721,21 @@ for pr in '|<<! ' '<<|-! <<' '<|&! <'; do
   check ask "bash <<EOF${nl}rm -rf /workspaces/q${nl}EOF${nl}${s}x" /tmp
   ms=$((($(date +%s%N) - t0) / 1000000))
   [ "$ms" -lt 1000 ] || { fail=1; echo "FAIL slow: 40 repeats of '${pr#*|}' took $ms ms"; }
+done
+# the ${ } scans stay linear (#61 N7): an opener with no closer, repeated to about 300,000 characters; the command
+# goes through a file because one argument is capped near 131,000 characters
+for shape in "rm -rf /workspaces/q '|\${a " "mkdir /tmp/x/'|\${a-" "rm -rf /workspaces/q; : '|\${!a["; do
+  want=ask; [ "${shape%%|*}" = "mkdir /tmp/x/'" ] && want=pass
+  s=${shape%%|*}
+  for _ in $(seq 60000); do s+=${shape#*|}; done
+  s+="'"
+  printf '%s' "$s" >"$tmp/long"
+  t0=$(date +%s%N)
+  out=$(jq -cn --rawfile c "$tmp/long" '{tool_name:"Bash",tool_input:{command:$c},cwd:"/tmp"}' \
+    | python3 -I "$hook" 2>"$err"); rc=$?
+  ms=$((($(date +%s%N) - t0) / 1000000))
+  verdict "$want" "'${shape#*|}' x 60000" "$out" "$rc"
+  [ "$ms" -lt 6000 ] || { fail=1; echo "FAIL slow: ${#s} characters of '${shape#*|}' took $ms ms"; }
 done
 # input of the wrong shape answers "ask" through the internal-error path instead of crashing
 check_raw error ''

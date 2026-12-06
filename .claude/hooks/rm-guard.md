@@ -42,7 +42,9 @@ Parser hardening (2026-11-22, from a security review): shell comments are stripp
 operand), backslash-newline continuations are joined first, operands with control characters ask, a wrapper whose
 options take values (`timeout -s KILL rm`, `env -u X rm`) asks when the command word is uncertain, any `rm`/`rmdir`
 after an `ln` or `cp -s` in the same command asks, and a cache target that is a symlink asks. A `$(mktemp ...)` result always asks (it is empty when mktemp
-fails, and later rebinding is hard to track). fd redirects (`2>&1`, `>/dev/null`) are removed before parsing.
+fails, and later rebinding is hard to track). fd redirects (`2>&1`, `>/dev/null`) are removed before parsing. Any
+other redirect before the command word (`2>/tmp/e rm ...`, `< f mv ...`, `>|f rm ...`, `2> f rm ...`) is skipped, so
+the command after it is still checked (dotfiles#61).
 
 Quoted operators (2026-11-30, from the review of dotfiles#42): only an unquoted `;`, `&`, `|` or newline ends a
 command. Inside quotes, or for `;`, `&` and `|` after a backslash, they stay part of an operand (a backslash before
@@ -80,7 +82,8 @@ these commands. A command name split by quoting, a backslash or a line continuat
 (`timeout`, `env`, `xargs`, `sudo`) or a path (`/bin/r\m`). A name built by expansion (`$'\x72m'`, `${X}m`,
 `r$@m`, backticks, a glob such as `/bin/r?`) is not seen: the hook stays silent and the normal permission rules
 decide. So is a command run through `eval` (`eval rm -rf /workspaces/q`), a shell's `-c` string (`sh -c`,
-`bash -c`), `env -S` or an alias. Directory tracking for relative
+`bash -c`), `env -S`, an alias or an `EXIT` trap body (`trap 'rm -rf /workspaces/q' EXIT`); an alias body can also
+change a tracked name. Directory tracking for relative
 cache targets misses a command word taken from a variable (`$X /etc`) and a function or alias defined in an earlier
 command. Repos that track their own `.claude/settings.json` with `rm`/`mkdir` ask rules keep prompting.
 
@@ -152,20 +155,32 @@ Hidden commands and changed variables (2026-12-03, dotfiles#51):
   - So does a write inside code bash evaluates: `$( )`, backticks, `<( )`, `${ }` and `NAME=( )` bodies
     (an assignment there may sit in a subshell or be cut apart by the segment split), arithmetic (`((D++))`,
     `$((D=7))`, `$[D=5]`, `${a[D=5]}`, `let D++`) and a descriptor stored in it (`exec {D}>f`). Plain
-    arguments are not searched (`python3 -c 'd=1'`).
-  - Names bash sets itself (`PWD`, `OLDPWD`, `_`, `REPLY`, `BASH_REMATCH`, `OPTARG` and the like) are never
-    trusted.
+    arguments are not searched (`python3 -c 'd=1'`). Known gaps (dotfiles#61): an escaped closer (`${x:-\}`)
+    ends a body early; arithmetic the scan does not read (a nested `(( ((1))+(D=1) ))` or
+    `$[ a[0]+(D=1) ]`, a subscript in a plain word such as `a[D=1]=1` or `unset 'a[(D=1)]'`) and a write in
+    an unquoted heredoc body read by a builtin (`: <<EOF`) are not seen.
+  - Names bash sets itself (`PWD`, `OLDPWD`, `_`, `REPLY`, `BASH_REMATCH`, `OPTARG` and the like), or whose
+    assignment it refuses or ignores (`UID`, `EUID`, `PPID`, `BASHOPTS`, `SHELLOPTS`, `BASH_VERSINFO`,
+    `GROUPS`), are never trusted.
   - A variable-setting builtin given a name built by expansion (`printf -v $Y`, `read $Y`, `export $Y=...`)
     can set any name, so it turns off variable tracking for the whole command.
   - A value with whitespace is not used, since an unquoted `$NAME` splits it.
   - `eval`, `source`, `.`, a nameref (`declare -n`), `${!x:=}`, a `trap` for any condition but `EXIT` (it may
     run between segments) or any `IFS` write turns off variable tracking for the whole command. So does
-    such a command word written as `$'eval'`, or as a variable the command assigns it to (`C=eval; $C ...`).
+    such a command word written as `$'eval'`, or as a variable the command assigns it to (`C=eval; $C ...`),
+    also after a redirect. Known gaps (dotfiles#61): a variable-setting builtin held in a variable is checked
+    against the name's first value only (`C=true; C=export; $C ${N}=...` is not seen), and an option attached
+    to a builtin that is not tracked as setting names (`wait -npD`) is not seen.
   - A target that uses an untrusted name asks for every command, `mkdir` included: its value may hold
     `..`, so the literal-prefix rule for `mkdir` does not apply (`D=../../etc; export D;
-    mkdir -p /tmp/x/$D` asks). So does any other `${ }` form of a name the command assigns (`${D:-q}`,
-    `${D%x}`, `${D[0]}`), an indirect `${!x}`, and a `${ }` holding `..`. A name the command never assigns,
-    such as a loop variable, still follows that rule (`${l%%:*}`).
+    mkdir -p /tmp/x/$D` asks). So does any other `${ }` form of a name a plain `NAME=value` earlier in the
+    command assigns (`${D:-q}`, `${D%x}`, `${D[0]}`), an indirect `${!x}`, and a `${ }` holding two adjacent
+    dots. A name the command never assigns, such as a loop variable, still follows that rule (`${l%%:*}`).
+    A name set only by `export NAME=`, `read`, `for` or `+=`, with no plain `NAME=value`, counts as never
+    assigned here (`read D <<< ..; mkdir -p /tmp/x/${D%x}/q` passes), and dots built from parts of a name
+    never assigned (`mkdir -p /tmp/x/.${E:-.}/q`) are not seen; this reaches only `mkdir` (dotfiles#61).
+  - An untrusted name in a relative target asks where a literal one would deny
+    (`D=0; : $[D=5]; rm -rf "$D"/y`): its value is unknown, so it may be absolute.
   - This errs towards asking, e.g. `d=...; for w in a b c d` asks for a later `$d`.
 
 ## Changing it
