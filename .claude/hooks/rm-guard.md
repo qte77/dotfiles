@@ -114,7 +114,14 @@ Hidden commands and changed variables (2026-12-03, dotfiles#51):
   backticks stand as a command word in it (after an operator, a keyword, an assignment or a redirect): checks for
   each shape kept missing the next one. So writing a script with a heredoc and running it in the same command
   (`cat > f <<EOF`...`EOF`, `bash f`) asks; write it and run it in two commands to avoid the prompt. A here-string
-  (`<<<`) in such a command asks, since its text is not checked as commands. A fed body whose own line names a
+  (`<<<`) in such a command asks, since its text is not checked as commands, but only when what receives it may be a
+  shell (review of dotfiles#62): its own segment, the pipeline after it, and the whole compound when it closes one
+  (`done <<< x`, `} <<< x`). These ask when they name a shell, `.`, `source` or `eval`, when their command word is
+  empty (`exec <<< x`), not literal (`$C`) or after a redirect the hook does not read, or when they write standard
+  output to a file (`cat <<< x > f; bash f`); `grep x <<< "$s"; bash run.sh` passes. A command longer than 4096
+  characters, one that cannot be split, and one that defines a function or holds a `case` ask as before. Known gap:
+  with no shell, `.`, `source` or `eval` named anywhere, a here-string is not checked (`C=bash; $C <<< x` passes). A
+  fed body whose own line names a
   shell (`bash <<EOF`) is checked in place with the rest of the command; the command is checked again with every
   body dropped, so quotes in a body cannot pair with quotes outside it; and each fed body is checked on its own. A
   body fed only through a shell named elsewhere may be input to another program (`python3 - <<EOF`), so a deny from

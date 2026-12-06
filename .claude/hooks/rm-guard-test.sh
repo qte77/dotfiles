@@ -605,6 +605,22 @@ check deny "bash <<'EOF'${nl}ln -s /workspaces /tmp/x/l${nl}EOF${nl}rm -rf r131"
 for feed in "bash <<< '$q'" "cat <<< '$q' | bash" ". /dev/stdin <<< '$q'"; do
   check ask "$feed" /tmp
 done
+# review of #62 item 6: a here-string asks only where what receives it may be a shell (its own segment and the
+# pipeline after it, a compound it closes, a command word that is not literal or is hidden behind a redirect)
+for feed in "{ bash; } <<< '$q'" "(bash) <<< '$q'" "while :; do bash; done <<< '$q'" "exec <<< '$q'; bash" \
+    "f() { bash; }; f <<< '$q'" "setsid bash <<< '$q'" "tee >(bash) <<< '$q'" "sudo -s <<< '$q'" \
+    "env bash <<< '$q'" "\$C <<< '$q'; bash /tmp/x/t.sh" "source /dev/stdin <<< '$q'" "eval \"\$(cat <<< '$q')\"" \
+    "cat <<< '$q' |& bash" "x=\$(cat <<< '$q'); bash -c \"\$x\"" "cat <<< '$q' > /tmp/x/f; bash /tmp/x/f" \
+    ">&/tmp/x/e <<< '$q' ./t.sh; bash /tmp/x/t.sh" "\$'bash' <<< '$q'" "/bin/ba? <<< '$q'; bash /tmp/x/t.sh"; do
+  check ask "$feed" /tmp
+done
+check pass "grep -c rm <<< '$q'; bash /tmp/x/t.sh" /tmp
+check pass "grep x <<< \"\$s\"; bash /tmp/x/t.sh; mkdir -p /tmp/x/y" /tmp
+check pass "while read l; do echo \"\$l\"; done <<< '$q'; sh /tmp/x/t.sh" /tmp
+check pass "python3 - <<< 'print(1)'; bash /tmp/x/t.sh; mkdir -p /tmp/x/y" /tmp
+check pass "cat <<< '$q' && bash /tmp/x/t.sh" /tmp
+# known gap: a here-string is only checked when a shell, `.`, `source` or `eval` is named somewhere in the command
+check pass "C=bash; \$C <<< '$q'" /tmp
 # a body only the broad rule keeps (no shell on its own line) may be data, so its denies ask
 check ask "python3 - <<'EOF'${nl}rm -rf ';'${nl}EOF${nl}bash /tmp/x/t.sh" /tmp
 check ask $'python3 - <<\'EOF\'\nrm -rf /tmp/x \nEOF\nbash /tmp/x/t.sh' /tmp
@@ -792,6 +808,8 @@ long=$(head -c 100000 /dev/zero | tr '\0' a)
 t0=$SECONDS
 check ask "echo $long; rm -rf /workspaces/q" /tmp
 check ask "echo ${long}<<<x; rm -rf /workspaces/q" /tmp
+# past SCAN_MAX the here-string rule is not applied and asks (here it is the only reason)
+check ask "echo ${long:0:5000}; grep -c rm <<< '$q'; bash /tmp/x/t.sh" /tmp
 [ $((SECONDS - t0)) -le 10 ] || { fail=1; echo "FAIL slow: two 100,000-character words took $((SECONDS - t0)) s"; }
 # repeated redirect prefixes stay fast: the 3 CodeQL ReDoS strings on SOURCE_WORD (#59), 40 repeats, each under 1 s
 for pr in '|<<! ' '<<|-! <<' '<|&! <'; do

@@ -180,6 +180,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `UID`, `EUID`, `PPID`, `BASHOPTS`, `SHELLOPTS` and `BASH_VERSINFO` (read-only, so bash refuses the
     assignment), `GROUPS` (bash ignores it) and `COPROC_PID` (bash sets it when a coproc starts) are never trusted.
   - `rm-guard.md` now lists the known gaps from #61 that this change leaves open, with pass rows that mark them.
+  - A here-string asks only when what receives it may be a shell (review of #62): its own segment, the pipeline
+    after it, or the compound it closes names a shell, `.`, `source` or `eval`, has a command word that is empty,
+    not literal or after an unread redirect, or writes standard output to a file. Before, any shell named in the
+    command made it ask (`grep x <<< "$s"; bash run.sh` now passes).
   - `mkdir` asks only when its target is known to land outside the scratch roots and `/workspaces` (owner request,
     review of #62). A resolved target is judged after normalising `..` (`mkdir -p /tmp/x/../y` passes,
     `/tmp/../etc/x` asks). A target with an expansion the hook cannot resolve (`$(dirname "$f")`, a loop variable,

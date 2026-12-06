@@ -1228,6 +1228,50 @@ UNREAD = "a quote, expansion, comment or heredoc could not be read as bash reads
 REWRITTEN = ("a heredoc with an unquoted delimiter is expanded by this shell before the other shell reads it, and a "
              "quote after a backslash or an expansion may then read differently; the body was not checked as it runs")
 HERE_STRING = "a here-string may be fed to a shell, which runs it as commands; it is not checked here"
+# A segment that ends a compound command; a here-string on it feeds every command in the compound.
+CLOSER = re.compile(r"(?:done|fi|esac|[})])(?![\w-])")
+# A redirect of standard output to a file.
+STDOUT_REDIRECT = re.compile(r"(?:1?>[>|]?|&>>?)(?![&(])")
+
+
+def here_string_fed(outside: str) -> bool:
+    """Whether what receives a here-string may be a shell, which runs it as commands; outside is the command with every
+    heredoc body dropped, in which a shell, `.`, `source` or `eval` is named somewhere (fed_to_shell).
+
+    Reason (owner, review of dotfiles#62 item 6): a shell named anywhere made every here-string ask, also one that
+    only feeds `grep` (`grep x <<< "$s"; bash run.sh`). The receiver is the segment holding the here-string, the
+    pipeline after it, and every earlier segment when it closes a compound (`done <<< x`). A command past SCAN_MAX,
+    one that cannot be split and one with a function or a case keep the old rule and ask.
+    """
+    if "<<<" not in outside:
+        return False
+    if len(unquote_joined(outside)) > SCAN_MAX:
+        return True
+    text = FD_REDIRECT.sub(" ", strip_comments(outside)[0])
+    if any(c in RESERVED for c in text) or (split := segments(text)) is None:
+        return True
+    parsed, ops = split
+    if any(deferral(words) for words in parsed):
+        return True
+    for k, words in enumerate(parsed):
+        if any("<<<" in word for word in words):
+            unit = list(range(k + 1)) if CLOSER.match(words[0]) else [k]
+            while operator_kind(ops[unit[-1]]) == "pipe" and unit[-1] + 1 < len(parsed):
+                unit.append(unit[-1] + 1)
+            if any(may_run_input(parsed[i]) for i in unit):
+                return True
+    return False
+
+
+def may_run_input(words: list[str]) -> bool:
+    """Whether a segment that receives a here-string may run it: it names a shell, `.`, `source` or `eval`, its
+    command word is empty (`exec <<< x`), not literal (`$C`) or after an unread redirect, or it writes standard
+    output to a file a later command may run (`cat <<< x > f; bash f`)."""
+    joined = " ".join(words)
+    cmd = command_word(words)[0]
+    return bool(names_shell(joined) or SOURCE_WORD.search(joined) or SUDO_SHELL.search(joined)
+                or cmd in ("", UNREAD_COMMAND) or UNSAFE.search(cmd)
+                or any(STDOUT_REDIRECT.match(word) and not NULL_REDIRECT.match(word) for word in words))
 # A quote after a backslash, or after the end of a `$NAME`, `${ }`, `$( )` or backtick expansion.
 QUOTE_AFTER_EXPANSION = re.compile(r"(?:\\|\$\w+|[})`])['\"]")
 
@@ -1269,7 +1313,7 @@ def check(command: str, cwd: str | None, depth: int, trusted: bool, linked: bool
         # Reason (#59 review N7): a body without a shell on its own line may be data for another program, so a deny
         # found in it asks instead (the text it names may not be a command at all).
         reasons += body_reasons if doc in inline else [str(r) for r in body_reasons]
-    if feeds and "<<<" in outside:
+    if feeds and here_string_fed(outside):
         reasons.append(HERE_STRING)
     if not closed:
         reasons.append(UNREAD)
