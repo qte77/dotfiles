@@ -188,7 +188,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     a bracket; more shells and source forms count as feeds (`rbash`, `zsh5`, `bash-static`, `pwsh`, `su`, `eval`,
     `sudo -s`, `$SHELL`, `${BASH}`, `$( )` or backticks as a command word, a redirect or assignment before `.`);
     a here-string in a fed command asks; a deny from a body fed only through a shell named elsewhere becomes an
-    ask; and each distinct text is checked once per command (10 nested heredocs took about 190 s).
+    ask; and each distinct text is checked once per command (10 nested heredocs took about 190 s). Fix round 2
+    (CodeQL): the redirect part of the source-word pattern no longer backtracks exponentially (24 repeats of `<<!`
+    and a blank took about 19 s), and text outside the bodies longer than 4096 characters counts as feeding them.
 - `.claude/hooks/rm-guard.py` (#55, review follow-ups of #54). Each case below has a test row in `rm-guard-test.sh`:
   - Text that only looked like a heredoc (`<<<EOF`, `"<<EOF"`, `$((1<<EOF))`, `$[ ]`, `${ }`, a comment) hid
     the lines after it, which bash runs. One linear scan now finds heredocs only where bash starts one, reads

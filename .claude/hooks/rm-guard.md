@@ -112,10 +112,11 @@ Hidden commands and changed variables (2026-12-03, dotfiles#51):
   it becomes an ask. A symlink made in one part of a fed command makes every `rm` in the other parts ask. With an
   unquoted delimiter (`<<EOF`) this shell expands the body before the other shell reads it, so the command asks
   when the body names a guarded command and has a quote right after a backslash, an expansion or a closing
-  bracket. Each distinct text is checked once per command, so nested heredocs stay fast. Not covered: a shell run
-  through another variable (`$SH <<EOF`), an alias or a function; `.` or `source` behind `sudo` or `env`; a body
-  fed to `xargs` or another program that runs its input; command text an expansion in an unquoted body produces;
-  and a symlink made in a fed body is not seen by the `$( )` checks.
+  bracket. Each distinct text is checked once per command, so nested heredocs stay fast, and a command whose text
+  outside the bodies is longer than 4096 characters counts as feeding them, so its scan stays fast too. Not
+  covered: a shell run through another variable (`$SH <<EOF`), an alias or a function; `.` or `source` behind
+  `sudo` or `env`; a body fed to `xargs` or another program that runs its input; command text an expansion in an
+  unquoted body produces; and a symlink made in a fed body is not seen by the `$( )` checks.
   One pass over the command follows quotes and expansions, so `<<WORD` starts a body only where bash
   starts one: not in a here-string (`<<<`), quotes, a comment, `$(( ))`, `$[ ]` or `${ }`. Several heredocs on one
   line are read in order. A body ends only at a line that is the word alone (after leading tabs for `<<-`). A body

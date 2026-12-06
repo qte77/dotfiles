@@ -598,6 +598,15 @@ t0=$SECONDS
 check ask "echo $long; rm -rf /workspaces/q" /tmp
 check ask "echo ${long}<<<x; rm -rf /workspaces/q" /tmp
 [ $((SECONDS - t0)) -le 10 ] || { fail=1; echo "FAIL slow: two 100,000-character words took $((SECONDS - t0)) s"; }
+# repeated redirect prefixes stay fast: the 3 CodeQL ReDoS strings on SOURCE_WORD (#59), 40 repeats, each under 1 s
+for pr in '|<<! ' '<<|-! <<' '<|&! <'; do
+  s=${pr%%|*}
+  for _ in $(seq 40); do s+=${pr#*|}; done
+  t0=$(date +%s%N)
+  check ask "bash <<EOF${nl}rm -rf /workspaces/q${nl}EOF${nl}${s}x" /tmp
+  ms=$((($(date +%s%N) - t0) / 1000000))
+  [ "$ms" -lt 1000 ] || { fail=1; echo "FAIL slow: 40 repeats of '${pr#*|}' took $ms ms"; }
+done
 # input of the wrong shape answers "ask" through the internal-error path instead of crashing
 check_raw error ''
 check_raw error 'not json'

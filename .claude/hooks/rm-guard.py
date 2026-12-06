@@ -76,7 +76,12 @@ FEED_SHELL = re.compile(r"(?:r?(?:ba|z|k|mk|da|a|ya|po)?sh|fish|t?csh|pwsh)(?:[\
 SUDO_SHELL = re.compile(r"\bsudo\s(?:[^\n;&|]*\s)?-(?:[A-Za-z]*[si]|-shell|-login)\b")
 # `.` or `source` as a command word: after an operator, a keyword, an assignment or a redirect (a heredoc too). A
 # command substitution there counts too: its output is run as a command.
-SOURCE_WORD = re.compile(r"(?:^|[\n;&|({!`])\s*(?:(?:\w+=\S*|\d*(?:<<-?|>>|[<>]&?)\s*\S+|if|while|until|eval|then|do"
+# Reason (#59 CodeQL, ReDoS): each redirect splits one way only. The operators exclude each other (`<<` never matches
+# as `<` plus an operand), and an operand never starts with `<`, `>`, `&`, `|` or `;` unless it is `<(` or `>(` after a
+# blank, so repeated `<<! ` or `<<-! ` no longer backtracks exponentially.
+REDIRECT = r"\d*(?:<<<|<<-|<<(?![-<])|>>|<>|>\||[<>]&?)(?:\s*[^\s<>&|;]|\s+[<>]\()\S*"
+SCAN_MAX = 4096  # longest text (outside heredoc bodies) fed_to_shell scans; longer counts as fed
+SOURCE_WORD = re.compile(r"(?:^|[\n;&|({!`])\s*(?:(?:\w+=\S*|" + REDIRECT + r"|if|while|until|eval|then|do"
                          r"|else|elif|time|command|builtin|!)\s+)*(?:(?:\.|source)\s|\$\(|`)")
 # Openers of quotes and expansions, longest first, with their closers and kinds. Only in "code" (the top level,
 # $( ), ( ) and backticks) does `<<` start a heredoc and a newline end the line its bodies follow.
@@ -327,8 +332,13 @@ def fed_to_shell(outside: str) -> bool:
     each shape kept missing the next one, so a shell name anywhere outside the bodies counts, and so does `.` or
     `source` as a command word. This errs towards checking a body that is only data.
     Reason (#59 review B1): the text is read with continuations joined as bash joins them (see unquote_joined).
+    Reason (#59 CodeQL): SOURCE_WORD and SUDO_SHELL retry from every start they can match at, so a line built
+    from repeated operators or `sudo` words takes quadratic time; past SCAN_MAX characters the bodies count as fed
+    (checked), never as data.
     """
     line = unquote_joined(outside)
+    if len(line) > SCAN_MAX:
+        return True
     return bool(SOURCE_WORD.search(line) or SUDO_SHELL.search(line)) or names_shell(line)
 
 
