@@ -114,12 +114,30 @@ check pass "cd /home/vscode/wt 2>/dev/null || mkdir -p /home/vscode/wt && cd /ho
 check pass "mkdir -p /home/vscode/cdpb"
 check ask "mkdir -p /home/vscode"
 check ask "rmdir /home/vscode/wt"
-check ask "mkdir \$X"
-check ask "mkdir -p \$X/sub"
+# mkdir asks only when the target is known to land outside the roots (owner, review of dotfiles#62): a target the
+# hook cannot resolve is judged by the literal part before the expansion
+check pass "mkdir \$X"
+check pass "mkdir -p \$X/sub"
 check ask "mkdir -p /\$X/sub"
 check ask "mkdir -p /etc/\$r"
-check ask "mkdir -p /workspaces/a/../\$r"
+check ask "mkdir -p /tmp\$r"
+check pass "mkdir -p /workspaces/a/../\$r"
 check ask "mkdir -p ~/\$r"
+check pass "mkdir -p ~/wt/\$r"
+check ask "mkdir -p /etc/{a,b}"
+check pass "mkdir -p /tmp/x/{a,b}"
+check pass "mkdir -p results/run/x/backup/\$(dirname \"\$f\")" /workspaces/qte77
+check pass "for d in a b; do mkdir -p \$d; done" /workspaces/qte77
+check pass "for d in a b; do mkdir -p \"\$d/scripts\"; done" /workspaces/qte77
+check pass "D=~/x; mkdir \$D" /workspaces/qte77
+check pass "d=\$(mktemp -d); mkdir \$d/x" /workspaces/qte77
+# a resolved target is judged after normalising '..'; a relative literal part that climbs with '..' still asks
+check pass "mkdir -p /tmp/x/../y"
+check pass "mkdir -p a/../b" /workspaces/qte77
+check ask "mkdir -p /tmp/../etc/x"
+check ask "mkdir -p ../../etc/\$r" /workspaces/qte77
+check ask "mkdir -p ~/x"
+check pass "mkdir -p ~/wt/x"
 check pass "for s in a b; do r=\${s%%:*}; mkdir -p /workspaces/temp/t/\$r-src; done"
 check pass "mkdir -p /tmp/x/\${r}/y"
 check ask "mv /tmp/a /workspaces/qte77/x"
@@ -362,16 +380,19 @@ check ask "D=/tmp/x/a; for i in 1 2; do rm -rf \$D; D=/workspaces/q; done" /tmp
 check ask "D=/tmp/x:/workspaces/q; IFS=:; rm -rf \$D" /tmp
 check ask "D=/tmp/x; declare -n R=D; R=/workspaces/q; rm -rf \$D/a" /tmp
 check ask "D=/tmp/x; . ./env.sh; rm -rf \$D/a" /tmp
-# a forgotten name never passes on a literal mkdir prefix: its value may hold '..' (review of dotfiles#54, finding 1)
-check ask "D=../../etc; export D; mkdir -p /tmp/x/\$D" /tmp
-check ask "D=../../etc; echo D; mkdir -p /tmp/x/\$D" /tmp
-check ask "D=../../etc; eval :; mkdir -p /tmp/x/\$D" /tmp
-check ask "D='../../etc y'; mkdir -p /tmp/x/\$D" /tmp
-check ask "D=../.ssh; export D; mkdir -p /home/vscode/wt/\$D/x" /tmp
-check ask "D=../../etc; export D; E=\$D/x; mkdir -p /tmp/x/\$E" /tmp
+# a forgotten name is a value the hook does not know: mkdir judges the literal part before it, so these pass although
+# the value may hold '..' (owner, review of dotfiles#62; they asked after the review of dotfiles#54, finding 1)
+check pass "D=../../etc; export D; mkdir -p /tmp/x/\$D" /tmp
+check pass "D=../../etc; echo D; mkdir -p /tmp/x/\$D" /tmp
+check pass "D=../../etc; eval :; mkdir -p /tmp/x/\$D" /tmp
+check pass "D='../../etc y'; mkdir -p /tmp/x/\$D" /tmp
+check pass "D=../.ssh; export D; mkdir -p /home/vscode/wt/\$D/x" /tmp
+check pass "D=../../etc; export D; E=\$D/x; mkdir -p /tmp/x/\$E" /tmp
+check pass "D='../../etc\$'; mkdir -p /tmp/x/\$D" /tmp
+check pass "D='../../e*'; mkdir -p /tmp/x/\$D" /tmp
+check ask "D=../../etc; export D; mkdir -p /etc/x/\$D" /tmp
+# a value the hook resolves is judged in full, '..' included
 check ask "D=../../etc; mkdir -p /tmp/x/\$D" /tmp
-check ask "D='../../etc\$'; mkdir -p /tmp/x/\$D" /tmp
-check ask "D='../../e*'; mkdir -p /tmp/x/\$D" /tmp
 # exec and coproc run the command after them
 check ask "exec rm -rf /workspaces/q" /tmp
 check ask "exec -a x rm -rf /workspaces/q" /tmp
@@ -617,14 +638,17 @@ check ask "REPLY=/tmp/x; read <<< /workspaces/q; rm -rf \$REPLY/y" /tmp
 check ask "_=/tmp/x; true /workspaces/q; rm -rf \$_/y" /tmp
 check ask "BASH_REMATCH=/tmp/x; [[ /workspaces/q =~ .* ]]; rm -rf \$BASH_REMATCH/y" /tmp
 check ask "PWD=/tmp/x; cd /workspaces; rm -rf \$PWD/y" /tmp
-# 9: mkdir with a \${ } form other than \${D}
-check ask "D=../../home/vscode/zz; mkdir -p /tmp/x/\${D:-q}" /tmp
-check ask "D=../../home/vscode/zz; mkdir -p /tmp/x/\${D%x}" /tmp
-check ask "D=../../home/vscode/zz; mkdir -p /tmp/x/\${D[0]}" /tmp
-check ask "D=../../home/vscode/zz; mkdir -p /tmp/x/\${D@Q}" /tmp
-check ask "mkdir -p /tmp/x/\${E:-..}/y" /tmp
+# 9: mkdir with a \${ } form other than \${D}: not resolved, so judged by the literal part before it (owner, review
+# of dotfiles#62); rm still asks
+check pass "D=../../home/vscode/zz; mkdir -p /tmp/x/\${D:-q}" /tmp
+check pass "D=../../home/vscode/zz; mkdir -p /tmp/x/\${D%x}" /tmp
+check pass "D=../../home/vscode/zz; mkdir -p /tmp/x/\${D[0]}" /tmp
+check pass "D=../../home/vscode/zz; mkdir -p /tmp/x/\${D@Q}" /tmp
+check pass "mkdir -p /tmp/x/\${E:-..}/y" /tmp
 check pass "D=zz; mkdir -p /tmp/x/\${D}/y" /tmp
-check ask "x=D; mkdir -p /tmp/x/\${!x}/y" /tmp
+check pass "x=D; mkdir -p /tmp/x/\${!x}/y" /tmp
+check ask "D=../../home/vscode/zz; mkdir -p /etc/\${D:-q}" /tmp
+check ask "D=zz; rm -rf /tmp/x/\${D:-q}" /tmp
 # a loop variable the command never assigns keeps the literal-prefix rule
 check pass "for l in a:b c:d; do mkdir -p /tmp/x/\${l%%:*}-src; done" /tmp
 # 6 (extra): an assignment inside a process substitution runs in a subshell
@@ -751,6 +775,7 @@ check pass "D=/tmp/x; wait -npD; rm -rf \$D/workspaces/q" /tmp
 check pass "D=x; a[D=1000]=1; rm -rf /tmp/claude-\$D" /tmp
 check pass "D=/tmp/x; (( ((1))+(D=1) )); rm -rf \$D/workspaces/q" /tmp
 check pass "D=/tmp/x; a=(1); unset 'a[(D=1)]'; rm -rf \$D/workspaces/q" /tmp
+# not gaps since the review of dotfiles#62: mkdir judges an unresolved target by the literal part before it
 check pass "read D <<< ..; mkdir -p /tmp/x/\${D%x}/q" /tmp
 check pass "mkdir -p /tmp/x/.\${E:-.}/q" /tmp
 # eval is not seen (rm-guard.md, How it is built); a plain redirect before it is skipped exactly (#62 review B3)

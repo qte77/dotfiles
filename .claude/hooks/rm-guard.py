@@ -21,7 +21,8 @@ import traceback
 
 # Policy (documented in rm-guard.md next to this file):
 # - SCRATCH roots: rm, rmdir, mkdir (and mv, still behind its ask rule) run without a prompt.
-# - CREATE roots: mkdir only (creation cannot destroy data), relative paths included;
+# - CREATE roots: mkdir only (creation cannot destroy data), relative paths included; a mkdir target the hook cannot
+#   resolve asks only when the literal part before the expansion is absolute and outside these roots;
 #   plus rm/rmdir of regenerable tool caches (CACHE_NAMES).
 # - Anything else, and every rm/rmdir/mv in a repo: ask.
 # - A relative rm/rmdir/mv target (no expansion or glob in it): deny, except a relative tool-cache path.
@@ -633,8 +634,8 @@ def expand(target: str, env: dict[str, str]) -> str:
     """Substitute $NAME / ${NAME} set literally earlier in the same command; unknown names stay and later ask."""
     target = VAR_REF.sub(lambda m: env.get(m.group(1) or m.group(2), m.group(0)), target)
     # Reason (dotfiles#57 item 9): another ${ } form (`${D:-q}`, `${D%x}`, `${D[0]}`, `${D@Q}`) of a name this command
-    # assigns, or an indirect `${!x}`, is not resolved here, so it gets the marker for a forgotten value; otherwise a
-    # value holding '..' would pass the literal-prefix rule for mkdir. A name the command never assigns keeps that rule.
+    # assigns, or an indirect `${!x}`, is not resolved here, so it gets the marker for a forgotten value and is judged
+    # as a value the hook does not know (check_target). A name the command never assigns stays as written.
     # Reason (dotfiles#61 N7): one left-to-right pass; a regex with [^}]* rescans to the end for each unclosed `${`.
     out, done = [], 0
     for m in BRACE_NAME.finditer(target):
@@ -871,8 +872,8 @@ def record_assignments(words: list[str], env: dict[str, str], unknown: set[str] 
     for word in words:
         name, value = ASSIGN.match(word).groups()
         value = expand(value, env)
-        # Reason (review of dotfiles#54): a forgotten name is replaced by a marker, not left as $NAME, so that a
-        # literal mkdir prefix ("mkdir -p /tmp/x/$D" with D=../../etc) cannot pass on a value that may hold '..'.
+        # Reason (review of dotfiles#54): a forgotten name is replaced by a marker, not left as $NAME, so a target that
+        # uses it is judged as a value the hook does not know: rm, rmdir and mv ask, mkdir judges the literal before it.
         if not trusted or unknown is None or name in unknown or re.search(r"\s", value) or UNSAFE.search(value):
             env[name] = FORGOTTEN
         else:
@@ -943,25 +944,34 @@ def collect_targets(cmd: str, operands: list[str], env: dict[str, str]) -> tuple
     return targets, None
 
 
+# Where a mkdir target stops being literal: an expansion, a glob, or a value this command may change (FORGOTTEN).
+MKDIR_CUT = re.compile(r"[$`~{}()<>*?\[\]\x00]")
+
+
 def check_mkdir(target: str) -> str | None:
-    """Creating a directory cannot destroy data; relative paths land in the session's repo or scratch dir."""
-    if ".." in target.split("/"):
-        return f"mkdir target '{target}' contains '..'"
-    if UNSAFE.search(target):
-        # Reason (dotfiles#57 item 9): a default or pattern word holding '..' (`${E:-..}`) reaches past the prefix.
-        # Linear (dotfiles#61 N7): a ${ } runs to the next }, so each }-delimited chunk is checked after its first ${.
-        if any(".." in chunk.partition("${")[2] for chunk in target.split("}")):
-            return f"mkdir target '{target}' has '..' inside a ${{ }} expansion"
-        # Reason: loop variables ("for r in ...; mkdir -p /workspaces/x/$r-src") cannot be resolved statically;
-        # creation is harmless when the literal part before the first expansion already sits inside a root.
-        prefix = os.path.dirname(target[:UNSAFE.search(target).start()])
-        if not (os.path.isabs(prefix) and inside_roots(prefix + "/x", CREATE_ROOTS) and "~" not in target):
-            return f"mkdir target '{target}' uses expansion or a glob outside a literal root prefix"
+    """Creating a directory cannot destroy data, so mkdir asks only when the target is known to land outside the roots.
+
+    Reason (owner, review of dotfiles#62): a fully resolved target asks only when it is absolute and resolves outside
+    CREATE_ROOTS. A target with an expansion the hook cannot resolve (an untrusted or forgotten name, `$( )`, `${ }`, a
+    glob, a loop variable) is judged by the directory of the literal part before it: an absolute one outside
+    CREATE_ROOTS asks, anything else passes, although the expansion may hold '..'. A relative literal part that climbs
+    with '..' asks, since it is known to leave the working directory.
+    """
+    shown = target.replace(FORGOTTEN, "${?}")
+    # Reason: a leading `~` or `~user` is a known home directory, not an unknown value (`~/x` is /home/vscode/x).
+    if target.startswith("~"):
+        target = os.path.expanduser(target)
+    cut = MKDIR_CUT.search(target)
+    literal = target if cut is None else os.path.dirname(target[:cut.start()])
+    if not os.path.isabs(literal):
+        if os.path.normpath(literal or ".").split("/")[0] == "..":
+            return f"mkdir target '{shown}' climbs above the working directory with '..'"
         return None
     # Reason: "mkdir -p /home/vscode/wt" (the root itself) is harmless; only rm/rmdir must stay strictly below.
-    if os.path.isabs(target) and not (inside_roots(target, CREATE_ROOTS) or os.path.realpath(target) in CREATE_ROOTS):
-        return f"mkdir target '{target}' is outside {', '.join(CREATE_ROOTS)}"
-    return None
+    if inside_roots(literal, CREATE_ROOTS) or os.path.realpath(literal) in CREATE_ROOTS:
+        return None
+    where = "is" if cut is None else "has a literal part"
+    return f"mkdir target '{shown}' {where} outside {', '.join(CREATE_ROOTS)}"
 
 
 def check_cache(cmd: str, target: str, cwd: str | None) -> str | None:
@@ -1019,10 +1029,10 @@ def check_plain(cmd: str, target: str) -> str | None:
 
 def check_target(cmd: str, target: str, cwd: str | None) -> str | None:
     """Route one target to the rule for its kind."""
-    if FORGOTTEN in target:
-        return f"{cmd} target uses a variable whose value this command may change before it runs"
     if cmd == "mkdir":
         return check_mkdir(target)
+    if FORGOTTEN in target:
+        return f"{cmd} target uses a variable whose value this command may change before it runs"
     cache = cmd in ("rm", "rmdir") and os.path.basename(target.rstrip("/")) in CACHE_NAMES
     # Reason: owner policy 2026-11-30. A relative target is judged without guessing the cwd: deny it, so the
     # retry names an absolute path. Expansions, globs and '~' keep asking; a relative cache path still passes.
