@@ -167,6 +167,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- `.claude/hooks/rm-guard.py` (#57, items 3, 4, 6 to 9 and 11): writes to a tracked variable that the segment walk
+  did not see. Each case below has a test row in `rm-guard-test.sh`, and each ask row was run in bash:
+  - A `trap` for any condition but `EXIT` (it may run between segments), `${!x:=}`, and `eval` spelled `$'eval'` or
+    held in a variable the command assigns now turn off variable tracking.
+  - A write inside code bash evaluates now untrusts the name: `$( )`, backticks, `<( )`, `${ }` and `NAME=( )`
+    bodies, arithmetic (`((D++))`, `$((D=7))`, `$[D=5]`, `${a[D=5]}`, `let D++`, `for ((...))`) and a descriptor
+    stored in it (`exec {D}>f`). So does a name after an attached option or before a redirect (`printf -vD`,
+    `read -aD`, `unset D</dev/null`) and a name built by brace expansion (`declare {D,E}=...`).
+  - Names bash sets itself (`PWD`, `_`, `REPLY`, `BASH_REMATCH` and others) are never trusted.
+  - `mkdir` with a `${ }` form other than `${D}` of a name the command assigns (`${D:-q}`, `${D%x}`, `${D[0]}`,
+    `${D@Q}`), an indirect `${!x}`, or a `${ }` holding `..` now asks; a loop variable keeps the literal-prefix rule.
 - `.claude/hooks/rm-guard.py` (#57, items 1, 2, 5 and 10). Each case below has a test row in `rm-guard-test.sh`:
   - A comment ending in a backslash was joined to the next line, which bash runs (`echo hi # c \`, newline,
     `rm -rf /workspaces/q`). Comments are now stripped before continuations are joined, and a `#` after a

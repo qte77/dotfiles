@@ -586,6 +586,64 @@ done
 # a body only the broad rule keeps (no shell on its own line) may be data, so its denies ask
 check ask "python3 - <<'EOF'${nl}rm -rf ';'${nl}EOF${nl}bash /tmp/x/t.sh" /tmp
 check ask $'python3 - <<\'EOF\'\nrm -rf /tmp/x \nEOF\nbash /tmp/x/t.sh' /tmp
+# --- dotfiles#57 part 2 (items 3, 4, 6 to 9, 11): writes to a tracked name that the walk did not see (each ask row
+# run in bash 5.2.21 with echo standing in for rm and mkdir)
+# 3: a trap that runs before each command (DEBUG, RETURN, ERR, a signal) can change any name
+check ask "trap ':;D=/workspaces/q' DEBUG; D=/tmp/x; rm -rf \$D/y" /tmp
+check pass "D=/tmp/x; trap 'echo done' EXIT; rm -rf \$D/y" /tmp
+# a trap list that names EXIT and also a per-command condition still runs before each command
+check ask "trap ':;D=/workspaces/q' EXIT DEBUG; D=/tmp/x; rm -rf \$D/y" /tmp
+# 4: \${!x:=...} assigns through a name held in another variable
+check ask "D=; x=D; : \${!x:=/workspaces/q}; rm -rf /tmp/zz\$D" /tmp
+# 6: an assignment inside \$( ), backticks, a=( ) or \${ } is not made by this shell's command list
+check ask "D=/workspaces/q; echo \$(true; D=/tmp/x; true); rm -rf \$D/y" /tmp
+check ask "echo \`true; D=/tmp/x; true\`; rm -rf \$D/y" /tmp
+check ask "a=(${nl}D=/tmp/x${nl}); rm -rf \$D/y" /tmp
+check ask "echo \${Z:-${nl}D=/tmp/x${nl}}; rm -rf \$D/y" /tmp
+# 7: writes through brace expansion, an attached option or redirect, \$'..' quoting or a variable command word
+check ask "D=/tmp/x; declare {D,E}=/workspaces/q; rm -rf \$D/y" /tmp
+check ask "D=/tmp/x; printf -vD %s /workspaces/q; rm -rf \$D/y" /tmp
+check ask "D=/tmp/x; read -aD <<< /workspaces/q; rm -rf \$D/y" /tmp
+check ask "D=/tmp/x; \$'export' \$'D'=/workspaces/q; rm -rf \$D/y" /tmp
+check ask "D=/tmp/x; \$'eval' D\$'=/workspaces/q'; rm -rf \$D/y" /tmp
+check ask "D=/tmp/x; unset D</dev/null; rm -rf \$D/y" /tmp
+check ask "D=/tmp/x; read -r D</tmp/f; rm -rf \$D/y" /tmp
+check ask "D=/tmp/x; C=export; \$C D=/workspaces/q; rm -rf \$D/y" /tmp
+check ask "D=/tmp/x; C=eval; \$C ': \$((D=7))'; rm -rf \$D/y" /tmp
+check pass "D=/tmp/x; export PATH=/usr/bin; rm -rf \$D/y" /tmp
+# 8: names the shell sets by itself
+check ask "REPLY=/tmp/x; read <<< /workspaces/q; rm -rf \$REPLY/y" /tmp
+check ask "_=/tmp/x; true /workspaces/q; rm -rf \$_/y" /tmp
+check ask "BASH_REMATCH=/tmp/x; [[ /workspaces/q =~ .* ]]; rm -rf \$BASH_REMATCH/y" /tmp
+check ask "PWD=/tmp/x; cd /workspaces; rm -rf \$PWD/y" /tmp
+# 9: mkdir with a \${ } form other than \${D}
+check ask "D=../../home/vscode/zz; mkdir -p /tmp/x/\${D:-q}" /tmp
+check ask "D=../../home/vscode/zz; mkdir -p /tmp/x/\${D%x}" /tmp
+check ask "D=../../home/vscode/zz; mkdir -p /tmp/x/\${D[0]}" /tmp
+check ask "D=../../home/vscode/zz; mkdir -p /tmp/x/\${D@Q}" /tmp
+check ask "mkdir -p /tmp/x/\${E:-..}/y" /tmp
+check pass "D=zz; mkdir -p /tmp/x/\${D}/y" /tmp
+check ask "x=D; mkdir -p /tmp/x/\${!x}/y" /tmp
+# a loop variable the command never assigns keeps the literal-prefix rule
+check pass "for l in a:b c:d; do mkdir -p /tmp/x/\${l%%:*}-src; done" /tmp
+# 6 (extra): an assignment inside a process substitution runs in a subshell
+check ask "cat <(true; D=/tmp/x; true); rm -rf \$D/y" /tmp
+# 11: numeric writes (an fd number, arithmetic, a subscript)
+check ask "D=/tmp/x; exec {D}>/dev/null; rm -rf \$D/y" /tmp
+check ask "D=/tmp/x; : \$((D=7)); rm -rf \$D/y" /tmp
+check ask "D=/tmp/x; x=\${a[D=5]}; rm -rf \$D/y" /tmp
+check ask "D=/tmp/x; let D=7; rm -rf \$D/y" /tmp
+check pass "D=/tmp/x; N=1; : \$((E=N+1)); rm -rf \$D/y" /tmp
+# 11, more forms: an arithmetic command, let, $[ ] and a C-style for
+check ask "D=0; ((D++)); rm -rf /tmp/x/\$D" /tmp
+check ask "D=0; let D++; rm -rf /tmp/x/\$D" /tmp
+check ask "D=/tmp/x; : \$[D=5]; rm -rf \$D/y" /tmp
+check ask "D=0; for ((i=0; i<1; D++, i++)); do :; done; rm -rf /tmp/x/\$D" /tmp
+# 3: a signal trap may run between any two commands; this errs towards asking
+check ask "trap -- ':;D=/workspaces/q' INT; D=/tmp/x; rm -rf \$D/y" /tmp
+# plain arguments are not shell code: an assignment or (( )) in them writes nothing
+check pass "D=/tmp/x; python3 -c 'import sys;D=1'; rm -rf \$D/y" /tmp
+check pass "D=/tmp/x; sed -i 's/(a) <= 8/((a) ?? 0) <= 8/' f; rm -rf \$D/y" /tmp
 # nested fed heredocs stay fast: each distinct text is checked once per command
 nest="$q"
 for d in 9 8 7 6 5 4 3 2 1 0; do nest="bash <<E$d${nl}\$($nest${nl})${nl}E$d"; done
