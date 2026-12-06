@@ -116,11 +116,14 @@ Hidden commands and changed variables (2026-12-03, dotfiles#51):
   (`cat > f <<EOF`...`EOF`, `bash f`) asks; write it and run it in two commands to avoid the prompt. A here-string
   (`<<<`) in such a command asks, since its text is not checked as commands, but only when what receives it may be a
   shell (review of dotfiles#62): its own segment, the pipeline after it, and the whole compound when it closes one
-  (`done <<< x`, `} <<< x`). These ask when they name a shell, `.`, `source` or `eval`, when their command word is
+  (`done <<< x`, `} <<< x`, `(bash; cat) <<< x`). A here-string inside a group, loop, subshell or substitution
+  asks (`{ cat <<< x; } | bash`, `bash <(cat <<< x)`), and so does one in a command with a backtick. The
+  receivers ask when they name a shell, `.`, `source` or `eval`, when their command word is
   empty (`exec <<< x`), not literal (`$C`) or after a redirect the hook does not read, or when they write standard
   output to a file (`cat <<< x > f; bash f`); `grep x <<< "$s"; bash run.sh` passes. A command longer than 4096
   characters, one that cannot be split, and one that defines a function or holds a `case` ask as before. Known gap:
-  with no shell, `.`, `source` or `eval` named anywhere, a here-string is not checked (`C=bash; $C <<< x` passes). A
+  with no shell, `.`, `source` or `eval` named anywhere, a here-string is not checked (`C=bash; $C <<< x` passes),
+  and a value read from one and run later is not followed (`read x <<< y; eval "$x"` passes). A
   fed body whose own line names a
   shell (`bash <<EOF`) is checked in place with the rest of the command; the command is checked again with every
   body dropped, so quotes in a body cannot pair with quotes outside it; and each fed body is checked on its own. A

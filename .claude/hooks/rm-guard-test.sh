@@ -619,6 +619,17 @@ check pass "grep x <<< \"\$s\"; bash /tmp/x/t.sh; mkdir -p /tmp/x/y" /tmp
 check pass "while read l; do echo \"\$l\"; done <<< '$q'; sh /tmp/x/t.sh" /tmp
 check pass "python3 - <<< 'print(1)'; bash /tmp/x/t.sh; mkdir -p /tmp/x/y" /tmp
 check pass "cat <<< '$q' && bash /tmp/x/t.sh" /tmp
+# a here-string inside a group, loop, subshell or substitution: its output leaves by a way the segments do not show
+for feed in "(bash; cat /dev/null) <<< '$q'" "(bash; cat ) <<< '$q'" "{ cat <<< '$q'; } | bash" \
+    "(cat <<< '$q'; true) | bash" "for i in 1; do cat <<< '$q'; done | sh" \
+    "{ cat <<< '$q'; } > /tmp/x/f; bash /tmp/x/f" "x=\$(echo; cat <<< '$q'); bash -c \"\$x\"" \
+    "bash <(true; cat <<< '$q')" "{ while read l; do echo \"\$l\"; done <<< '$q'; } | bash" \
+    "echo \`cat <<< '$q'\` | bash"; do
+  check ask "$feed" /tmp
+done
+check pass "if true; then :; fi; grep -c rm <<< '$q'; bash /tmp/x/t.sh" /tmp
+# known gap: a value read from a here-string and run later (read, mapfile) is not followed
+check pass "read x <<< '$q'; eval \"\$x\"" /tmp
 # known gap: a here-string is only checked when a shell, `.`, `source` or `eval` is named somewhere in the command
 check pass "C=bash; \$C <<< '$q'" /tmp
 # a body only the broad rule keeps (no shell on its own line) may be data, so its denies ask

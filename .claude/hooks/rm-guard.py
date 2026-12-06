@@ -1228,8 +1228,26 @@ UNREAD = "a quote, expansion, comment or heredoc could not be read as bash reads
 REWRITTEN = ("a heredoc with an unquoted delimiter is expanded by this shell before the other shell reads it, and a "
              "quote after a backslash or an expansion may then read differently; the body was not checked as it runs")
 HERE_STRING = "a here-string may be fed to a shell, which runs it as commands; it is not checked here"
-# A segment that ends a compound command; a here-string on it feeds every command in the compound.
-CLOSER = re.compile(r"(?:done|fi|esac|[})])(?![\w-])")
+# Words that open or close a compound command where a command word stands; `(` and `)` are counted in any word.
+OPEN_WORDS = {"if", "while", "until", "for", "select", "case", "{"}
+CLOSE_WORD = re.compile(r"(?:done|fi|esac|\})(?![\w-])")
+
+
+def nesting(words: list[str]) -> tuple[int, bool]:
+    """The change in nesting over words (compound commands, subshells, `$( )`, `<( )`), and whether a word closes one.
+    A `(` or `)` in quoted text counts too, which only makes the caller ask more."""
+    depth, closes, lead = 0, False, True
+    for word in words:
+        bare = word.lstrip("(")
+        step = word.count("(") - word.count(")")
+        if lead and bare in OPEN_WORDS:
+            step += 1
+        if lead and CLOSE_WORD.match(word) or ")" in word:
+            closes = True
+            step -= bool(lead and CLOSE_WORD.match(word))
+        depth += step
+        lead = bare in OPEN_WORDS or bare in KEYWORDS or bare == "time"
+    return depth, closes
 # A redirect of standard output to a file.
 STDOUT_REDIRECT = re.compile(r"(?:1?>[>|]?|&>>?)(?![&(])")
 
@@ -1240,26 +1258,34 @@ def here_string_fed(outside: str) -> bool:
 
     Reason (owner, review of dotfiles#62 item 6): a shell named anywhere made every here-string ask, also one that
     only feeds `grep` (`grep x <<< "$s"; bash run.sh`). The receiver is the segment holding the here-string, the
-    pipeline after it, and every earlier segment when it closes a compound (`done <<< x`). A command past SCAN_MAX,
-    one that cannot be split and one with a function or a case keep the old rule and ask.
+    pipeline after it, and every earlier segment when it closes a compound (`done <<< x`, `(bash; cat) <<< x`).
+    Reason (review of dotfiles#62, round 2): inside a group, loop, subshell or substitution the output leaves by a way
+    the segments do not show (`{ cat <<< x; } | bash`, `bash <(cat <<< x)`), so a nested here-string asks. A command
+    past SCAN_MAX, one that cannot be split, one with a backtick and one with a function or a case ask too.
     """
     if "<<<" not in outside:
         return False
     if len(unquote_joined(outside)) > SCAN_MAX:
         return True
     text = FD_REDIRECT.sub(" ", strip_comments(outside)[0])
-    if any(c in RESERVED for c in text) or (split := segments(text)) is None:
+    if "`" in text or any(c in RESERVED for c in text) or (split := segments(text)) is None:
         return True
     parsed, ops = split
     if any(deferral(words) for words in parsed):
         return True
+    depth = 0
     for k, words in enumerate(parsed):
-        if any("<<<" in word for word in words):
-            unit = list(range(k + 1)) if CLOSER.match(words[0]) else [k]
+        at = next((i for i, word in enumerate(words) if "<<<" in word), None)
+        if at is not None:
+            step, closes = nesting([*words[:at], words[at].split("<<<")[0]])
+            if depth + step:
+                return True
+            unit = list(range(k + 1)) if closes else [k]
             while operator_kind(ops[unit[-1]]) == "pipe" and unit[-1] + 1 < len(parsed):
                 unit.append(unit[-1] + 1)
             if any(may_run_input(parsed[i]) for i in unit):
                 return True
+        depth += nesting(words)[0]
     return False
 
 
