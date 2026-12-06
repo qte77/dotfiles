@@ -95,15 +95,28 @@ Hidden commands and changed variables (2026-12-03, dotfiles#51):
   directory not tracked here, and an arm's command follows its pattern word. A `mkdir` asks only where a
   header or pattern hides it (`f() { mkdir`, `x) mkdir`).
 - **Heredocs** (dotfiles#55). A heredoc body is data and is dropped before the check. A body that may be fed to a
-  shell stays and is checked as commands, and no variable is trusted in that command, since the other shell neither
-  sees this one's unexported values nor sets values here (dotfiles#57). Bodies count as fed when a shell name stands
-  anywhere in the command outside the bodies, quotes and backslash-newlines removed (`bash <<EOF`, `(bash) <<EOF`,
-  `cat <<EOF | bash`, `{ cat <<EOF`...`} | bash`, `exec <<EOF`...`bash`, a fifo read by `bash`, `"bash"`, `b''ash`,
-  `$'bash'`, `ksh`), or when `.` or `source` is a command word in it: checks for each shape kept missing the next one.
-  So writing a script with a heredoc and running it in the same command (`cat > f <<EOF`...`EOF`, `bash f`) asks;
-  write it and run it in two commands to avoid the prompt. A command with fed bodies is checked with them kept, with
-  every body dropped, and each fed body on its own, so quotes in a kept body cannot pair with quotes outside it and
-  hide a command. One pass over the command follows quotes and expansions, so `<<WORD` starts a body only where bash
+  shell is also checked as commands, on its own and with no value from this shell; when the heredoc's own line
+  names a shell (`bash <<EOF`), no variable in the command is trusted, since the other shell neither sees this
+  one's unexported values nor sets values here (dotfiles#57). Bodies count as fed when a shell name stands anywhere
+  in the command outside the bodies, with comments, quotes, backslash-newlines and `${ }` braces removed
+  (`bash <<EOF`, `(bash) <<EOF`, `cat <<EOF | bash`, `{ cat <<EOF`...`} | bash`, `exec <<EOF`...`bash`, a fifo
+  read by `bash`, `"bash"`, `b''ash`, `rbash`, `zsh5`, `bash-static`, `ksh`, `pwsh`, `su`, `eval`, `$SHELL`,
+  `${BASH}`, `$0`), when `sudo -s`, `-i`, `--shell` or `--login` stands in it, or when `.`, `source`, `$( )` or
+  backticks stand as a command word in it (after an operator, a keyword, an assignment or a redirect): checks for
+  each shape kept missing the next one. So writing a script with a heredoc and running it in the same command
+  (`cat > f <<EOF`...`EOF`, `bash f`) asks; write it and run it in two commands to avoid the prompt. A here-string
+  (`<<<`) in such a command asks, since its text is not checked as commands. A fed body whose own line names a
+  shell (`bash <<EOF`) is checked in place with the rest of the command; the command is checked again with every
+  body dropped, so quotes in a body cannot pair with quotes outside it; and each fed body is checked on its own. A
+  body fed only through a shell named elsewhere may be input to another program (`python3 - <<EOF`), so a deny from
+  it becomes an ask. A symlink made in one part of a fed command makes every `rm` in the other parts ask. With an
+  unquoted delimiter (`<<EOF`) this shell expands the body before the other shell reads it, so the command asks
+  when the body names a guarded command and has a quote right after a backslash, an expansion or a closing
+  bracket. Each distinct text is checked once per command, so nested heredocs stay fast. Not covered: a shell run
+  through another variable (`$SH <<EOF`), an alias or a function; `.` or `source` behind `sudo` or `env`; a body
+  fed to `xargs` or another program that runs its input; command text an expansion in an unquoted body produces;
+  and a symlink made in a fed body is not seen by the `$( )` checks.
+  One pass over the command follows quotes and expansions, so `<<WORD` starts a body only where bash
   starts one: not in a here-string (`<<<`), quotes, a comment, `$(( ))`, `$[ ]` or `${ }`. Several heredocs on one
   line are read in order. A body ends only at a line that is the word alone (after leading tabs for `<<-`). A body
   without its closing line ends the search: bash reads it to the end, and the rest is checked as commands. In the
