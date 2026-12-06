@@ -697,6 +697,46 @@ SHELL_SET = {"_", "PWD", "OLDPWD", "REPLY", "BASH_REMATCH", "MAPFILE", "OPTARG",
              "DIRSTACK", "COLUMNS", "LINES"}
 
 
+def effective_command(cmd: str, heads: dict[str, set[str]]) -> str | None:
+    """The command word as bash may run it; None when it may be a builtin that can change any name.
+
+    Reason (dotfiles#57 item 7): a command word quoted as `$'eval'` is eval. One that is a variable the command assigns
+    (`C=eval; $C ...`) counts as the first word of each value it gets; any other variable command word is taken as it
+    stands, since treating every one as a possible eval asked for 32 past commands (`$G` holding a gh or git wrapper).
+    """
+    ref = re.fullmatch(r"\$\{?(\w+)\}?", cmd)
+    if ref and ref.group(1) in heads:
+        values = heads[ref.group(1)]
+        if values & {"eval", "source", ".", "declare", "typeset", "local", "trap"}:
+            return None
+        cmd = next(iter(values)) if len(values) == 1 else ""
+    return cmd.replace("$", "")
+
+
+def untrusts_all(cmd: str, operands: list[str]) -> bool:
+    """True for eval, source, a nameref, a setter given a built name, or a trap that may run between segments."""
+    return cmd in ("eval", "source", ".") or (cmd in ("declare", "typeset", "local") and any(
+        re.match(r"^-[a-zA-Z]*n", w) for w in operands)) or indirect_write(cmd, operands) or (
+        cmd == "trap" and per_command_trap(operands))
+
+
+def segment_names(words: list[str], heads: dict[str, set[str]]) -> tuple[set[str], list[str]] | None:
+    """For a segment that is not a plain assignment: the names it may write and the code text it evaluates (`let`
+    operands); None when it may change any name or how values split (an IFS write)."""
+    cmd, operands, _, _ = command_word(words)
+    cmd = effective_command(cmd, heads)
+    tokens = [t.lstrip("({") for w in words for t in w.split()]
+    if cmd is None or untrusts_all(cmd, operands) or any(
+            t == "IFS" or t.startswith(("IFS=", "IFS+=", "IFS[")) for t in tokens):
+        return None
+    named = option_names(cmd, operands) if cmd in SETTERS or cmd == "printf" else set()
+    # A word naming it (`D`, `D=`, `D+=`, `D[`, `D<`, `D>`) or a descriptor stored in it (`exec {D}>f`; FD_REDIRECT may
+    # have cut `>/dev/null`, leaving `{D}`).
+    named |= {m.group(1) for t in tokens if (m := re.match(r"(\w+)(?:$|\+?=|[\[<>])", t))}
+    named |= {m.group(1) for w in words if (m := re.match(r"\{(\w+)\}(?:[<>]|$)", w))}
+    return named, operands if cmd == "let" else []
+
+
 def unknown_names(parsed: list[list[str]], command: str) -> set[str] | None:
     """Names set by a plain assignment that something else in the command may also change; None when no name can be
     trusted at all.
@@ -717,7 +757,6 @@ def unknown_names(parsed: list[list[str]], command: str) -> set[str] | None:
     texts = bodies + construct_bodies(command) + arithmetic(command)
     counts: dict[str, int] = {}
     heads: dict[str, set[str]] = {}  # name -> first word of each value assigned to it
-    tokens: list[str] = []
     named: set[str] = set()
     loop = False
     for words in parsed:
@@ -727,36 +766,16 @@ def unknown_names(parsed: list[list[str]], command: str) -> set[str] | None:
                 counts[name] = counts.get(name, 0) + 1
                 heads.setdefault(name, set()).add((value.split() or [""])[0])
             continue
-        cmd, operands, _, _ = command_word(words)
-        # A command word quoted as `$'eval'` is eval. One that is a variable the command assigns (`C=eval; $C ...`)
-        # counts as the first word of each value it gets; any other variable command word is taken as it stands, since
-        # treating every one as a possible eval asked for 32 past commands (`$G` holding a gh or git wrapper).
-        ref = re.fullmatch(r"\$\{?(\w+)\}?", cmd)
-        if ref and ref.group(1) in heads:
-            if any(head in ("eval", "source", ".", "declare", "typeset", "local", "trap") for head in heads[ref.group(1)]):
-                return None
-            cmd = next(iter(heads[ref.group(1)])) if len(heads[ref.group(1)]) == 1 else ""
-        cmd = cmd.replace("$", "")
-        if cmd in ("eval", "source", ".") or (cmd in ("declare", "typeset", "local") and any(
-                re.match(r"^-[a-zA-Z]*n", w) for w in operands)) or indirect_write(cmd, operands) or (
-                cmd == "trap" and per_command_trap(operands)):
+        found = segment_names(words, heads)
+        if found is None:
             return None
-        if cmd in SETTERS or cmd == "printf":
-            named |= option_names(cmd, operands)
+        named |= found[0]
+        texts += found[1]
         loop = loop or words[0].lstrip("({") in LOOPS
-        tokens += [t.lstrip("({") for w in words for t in w.split()]
-        if cmd == "let":
-            texts += operands
-        # A descriptor stored in a name (`exec {D}>f`); FD_REDIRECT may have cut `>/dev/null`, leaving `{D}`.
-        named |= {m.group(1) for w in words if (m := re.match(r"\{(\w+)\}(?:[<>]|$)", w))}
-    if "IFS" in counts or any(t == "IFS" or t.startswith(("IFS=", "IFS+=", "IFS[")) for t in tokens):
+    if "IFS" in counts:
         return None
-    written = written_names("\n".join(texts))
-    return {name for name, count in counts.items()
-            if name in SHELL_SET or name in named or (loop and count > 1) or re.search(r"\$\{" + name + r":?=", command)
-            or name in written
-            or any(t == name or t.startswith((name + "=", name + "+=", name + "[", name + "<", name + ">"))
-                   for t in tokens)}
+    named |= set(re.findall(r"\$\{(\w+):?=", command)) | SHELL_SET | written_names("\n".join(texts))
+    return {name for name, count in counts.items() if name in named or (loop and count > 1)}
 
 
 def record_assignments(words: list[str], env: dict[str, str], unknown: set[str] | None, trusted: bool) -> bool:
