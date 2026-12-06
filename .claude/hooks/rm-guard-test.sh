@@ -807,6 +807,19 @@ check pass "read D <<< ..; mkdir -p /tmp/x/\${D%x}/q" /tmp
 check pass "mkdir -p /tmp/x/.\${E:-.}/q" /tmp
 # eval is not seen (rm-guard.md, How it is built); a plain redirect before it is skipped exactly (#62 review B3)
 check pass "</bin/rm eval rm -rf /workspaces/q" /tmp
+# the same holds behind every plain redirect form: the verdict is the bare form's, for eval and for a trap body
+for pre in "" "<f " "2>f " ">>f " "{fd}>f "; do
+  check pass "${pre}eval rm -rf /workspaces/q" /tmp
+  check pass "${pre}trap 'rm -rf /workspaces/q' INT" /tmp
+  check ask "D=/tmp/x; ${pre}eval D=/workspaces; rm -rf \$D/q" /tmp
+done
+for pre in "" "<f " "2>f "; do
+  check pass "${pre}trap 'rm -rf /workspaces/q' EXIT" /tmp
+done
+check ask "<<<w eval rm -rf /workspaces/q" /tmp
+check pass "<<<w trap 'rm -rf /workspaces/q' INT" /tmp
+check ask "D=/tmp/x; <<<w eval D=/workspaces; rm -rf \$D/q" /tmp
+check ask "D=/tmp/x; </bin/rm eval D=/workspaces; rm -rf \$D/q" /tmp
 check pass "D=; : <<EOF${nl}\${D:=/../workspaces/q}${nl}EOF${nl}rm -rf /tmp/x\$D" /tmp
 # nested fed heredocs stay fast: each distinct text is checked once per command
 nest="$q"
