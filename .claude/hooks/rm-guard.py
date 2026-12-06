@@ -584,7 +584,12 @@ FORGOTTEN = "\x00"
 
 def expand(target: str, env: dict[str, str]) -> str:
     """Substitute $NAME / ${NAME} set literally earlier in the same command; unknown names stay and later ask."""
-    return VAR_REF.sub(lambda m: env.get(m.group(1) or m.group(2), m.group(0)), target)
+    target = VAR_REF.sub(lambda m: env.get(m.group(1) or m.group(2), m.group(0)), target)
+    # Reason (dotfiles#57 item 9): another ${ } form (`${D:-q}`, `${D%x}`, `${D[0]}`, `${D@Q}`) of a name this command
+    # assigns, or an indirect `${!x}`, is not resolved here, so it gets the marker for a forgotten value; otherwise a
+    # value holding '..' would pass the literal-prefix rule for mkdir. A name the command never assigns keeps that rule.
+    return re.sub(r"\$\{(!?)#?(\w+)[^}]*\}", lambda m: FORGOTTEN if m.group(1) or m.group(2) in env else m.group(0),
+                  target)
 
 
 def plain_assignment(words: list[str]) -> bool:
@@ -609,7 +614,127 @@ def indirect_write(cmd: str, operands: list[str]) -> bool:
         names = [w.split("=", 1)[0] for w in operands]
     else:
         return False
-    return any(c in name for name in names for c in "$`")
+    # Reason (dotfiles#57 item 7): a brace expansion (`declare {D,E}=...`) also builds names.
+    return any(c in name for name in names for c in "$`{")
+
+
+def option_names(cmd: str, operands: list[str]) -> set[str]:
+    """Names a variable-setting builtin may take from an option word: the name after `printf -v`, or any tail of a
+    clustered option (`read -aD`, `read -raD`), since which letters take a value differs per builtin."""
+    if cmd == "printf":
+        return {w[2:] for w in operands if w.startswith("-v") and len(w) > 2}
+    return {w[k:] for w in operands if w.startswith("-") and not w.startswith("--") for k in range(2, len(w))}
+
+
+def per_command_trap(operands: list[str]) -> bool:
+    """True for a trap whose action may run between this command's segments: any condition but EXIT (DEBUG, RETURN,
+    ERR or a signal)."""
+    words = [w for w in operands if w != "--"]
+    if not words or words[0].startswith("-") and words[0] != "-":
+        return False
+    return any(w.upper().removeprefix("SIG") not in ("EXIT", "0") for w in words[1:])
+
+
+# Reason (dotfiles#57 item 6): a ${ } or NAME=( ) body may span a `;` or a newline, where the segment split cuts out
+# an assignment this shell never makes. Quotes are not followed, so a quoted `${` errs towards asking.
+CONSTRUCT = re.compile(r"\$\{|[\w\]]\+?=\(")
+
+
+def construct_bodies(command: str) -> list[str]:
+    """The text inside each outermost ${ } and NAME=( ), up to its matching closer or the end of the command."""
+    out, i, n = [], 0, len(command)
+    while m := CONSTRUCT.search(command, i):
+        opener = command[m.end() - 1]
+        closer = "}" if opener == "{" else ")"
+        depth, j = 1, m.end()
+        while j < n and depth:
+            depth += (command[j] == opener) - (command[j] == closer)
+            j += 1
+        out.append(command[m.end():j])
+        i = j
+    return out
+
+
+# A name followed by an assignment operator (`D=7`, `D+=1`, `D[i]<<=2`), or by `++`/`--`, or after them. A subscript
+# that holds another `[` counts as a write too, which keeps each match short: the scan stays linear.
+WRITE = re.compile(r"(?<![\w$])([A-Za-z_]\w*)\s*(?:\[[^\[\]]*(?:\[|\]\s*(?:[-+*/%&|^]|<<|>>)?=(?!=))"
+                   r"|(?:[-+*/%&|^]|<<|>>)?=(?!=)|\+\+|--)|(?:\+\+|--)\s*([A-Za-z_]\w*)")
+
+
+def written_names(text: str) -> set[str]:
+    """Names that text, shell code bash evaluates, may write: an assignment, a compound or arithmetic one
+    (`D=7`, `D+=1`, `a[D=5]`), or `D++`/`--D`."""
+    return {m.group(1) or m.group(2) for m in WRITE.finditer(text)}
+
+
+def arithmetic(command: str) -> list[str]:
+    """The text of each `((...))` (also `for ((...))`) and `$[...]`.
+
+    Reason (dotfiles#57 item 11): arithmetic can assign. An unclosed `((` is not arithmetic (bash reads nested
+    subshells, which the walk already untrusts), and once one has no closer after it no later one has either, so the
+    scan stops there and stays linear.
+    """
+    out = []
+    for opener, closer in (("((", "))"), ("$[", "]")):
+        i = 0
+        while (start := command.find(opener, i)) >= 0:
+            if opener == "((" and start and command[start - 1] == "$":
+                i = start + 2
+                continue
+            end = command.find(closer, start + 2)
+            if end < 0:
+                break
+            out.append(command[start + 2:end])
+            i = end + len(closer)
+    return out
+
+
+# Reason (dotfiles#57 item 8): bash sets these itself while the command runs (read, cd, [[ =~ ]], any command for
+# `_`), so a value assigned earlier in the command cannot be trusted.
+SHELL_SET = {"_", "PWD", "OLDPWD", "REPLY", "BASH_REMATCH", "MAPFILE", "OPTARG", "OPTIND", "COPROC", "RANDOM",
+             "SRANDOM", "SECONDS", "LINENO", "PIPESTATUS", "BASH_COMMAND", "BASHPID", "BASH_SUBSHELL", "EPOCHSECONDS",
+             "EPOCHREALTIME", "HISTCMD", "FUNCNAME", "BASH_SOURCE", "BASH_LINENO", "BASH_ARGC", "BASH_ARGV",
+             "DIRSTACK", "COLUMNS", "LINES"}
+
+
+def effective_command(cmd: str, heads: dict[str, set[str]]) -> str | None:
+    """The command word as bash may run it; None when it may be a builtin that can change any name.
+
+    Reason (dotfiles#57 item 7): a command word quoted as `$'eval'` is eval. One that is a variable the command assigns
+    (`C=eval; $C ...`) counts as the first word of each value it gets; any other variable command word is taken as it
+    stands, since treating every one as a possible eval asked for 32 past commands (`$G` holding a gh or git wrapper).
+    """
+    ref = re.fullmatch(r"\$\{?(\w+)\}?", cmd)
+    if ref and ref.group(1) in heads:
+        values = heads[ref.group(1)]
+        if values & {"eval", "source", ".", "declare", "typeset", "local", "trap"}:
+            return None
+        cmd = next(iter(values)) if len(values) == 1 else ""
+    return cmd.replace("$", "")
+
+
+def untrusts_all(cmd: str, operands: list[str]) -> bool:
+    """True for eval, source, a nameref, a setter given a built name, or a trap that may run between segments."""
+    return cmd in ("eval", "source", ".") or (cmd in ("declare", "typeset", "local") and any(
+        re.match(r"^-[a-zA-Z]*n", w) for w in operands)) or indirect_write(cmd, operands) or (
+        cmd == "trap" and per_command_trap(operands))
+
+
+def segment_names(words: list[str], heads: dict[str, set[str]]) -> tuple[set[str], list[str]] | None:
+    """For a segment that is not a plain assignment: the names it may write and the code text it evaluates (`let`
+    operands); None when it may change any name or how values split (an IFS write)."""
+    cmd, operands, _, _ = command_word(words)
+    cmd = effective_command(cmd, heads)
+    tokens = [t.lstrip("({") for w in words for t in w.split()]
+    if cmd is None or untrusts_all(cmd, operands) or any(
+            t == "IFS" or t.startswith(("IFS=", "IFS+=", "IFS[")) for t in tokens):
+        return None
+    named = option_names(cmd, operands) if cmd in SETTERS or cmd == "printf" else set()
+    # A word naming it (`D`, `D=`, `D+=`, `D[`, `D<`, `D>`) or a descriptor stored in it (`exec {D}>f`; FD_REDIRECT may
+    # have cut `>/dev/null`, leaving `{D}`).
+    named |= {m.group(1) for t in tokens if (m := re.match(r"(\w+)(?:$|\+?=|[\[<>])", t))}
+    named |= {m.group(1) for w in words if (m := re.match(r"\{(\w+)\}(?:[<>]|$)", w))}
+    return named, operands if cmd == "let" else []
 
 
 def unknown_names(parsed: list[list[str]], command: str) -> set[str] | None:
@@ -620,27 +745,37 @@ def unknown_names(parsed: list[list[str]], command: str) -> set[str] | None:
     assignment inside a loop changes a value the segment walk would otherwise take from the plain assignment; eval,
     source, a nameref or an IFS write can change any name or how its value splits. Any word that names the variable
     counts, wherever it stands, so this errs towards asking.
+    Reason (dotfiles#57 items 3, 4, 6 to 8, 11): a trap that runs between segments, `${!x:=}`, and a command word
+    built by quoting or a variable (`$'eval'`, `$C`) can also change any name; an assignment inside $( ), backticks,
+    <( ), ${ } or NAME=( ), an option word (`printf -vD`), a redirect (`unset D</dev/null`) or an arithmetic or
+    descriptor write changes this one; and bash changes the names in SHELL_SET itself.
     """
+    bodies = substitutions(command)
+    if bodies is None or re.search(r"\$\{!\w+(?:\[[^\]]*\])?:?=", command):
+        return None
+    # Only text bash evaluates as code is searched for writes, never plain arguments (`python3 -c "d=1"`).
+    texts = bodies + construct_bodies(command) + arithmetic(command)
     counts: dict[str, int] = {}
-    tokens: list[str] = []
+    heads: dict[str, set[str]] = {}  # name -> first word of each value assigned to it
+    named: set[str] = set()
     loop = False
     for words in parsed:
         if plain_assignment(words):
             for word in words:
-                name = ASSIGN.match(word).group(1)
+                name, value = ASSIGN.match(word).groups()
                 counts[name] = counts.get(name, 0) + 1
+                heads.setdefault(name, set()).add((value.split() or [""])[0])
             continue
-        cmd, operands, _, _ = command_word(words)
-        if cmd in ("eval", "source", ".") or (cmd in ("declare", "typeset", "local") and any(
-                re.match(r"^-[a-zA-Z]*n", w) for w in operands)) or indirect_write(cmd, operands):
+        found = segment_names(words, heads)
+        if found is None:
             return None
+        named |= found[0]
+        texts += found[1]
         loop = loop or words[0].lstrip("({") in LOOPS
-        tokens += [t.lstrip("({") for w in words for t in w.split()]
-    if "IFS" in counts or any(t == "IFS" or t.startswith(("IFS=", "IFS+=", "IFS[")) for t in tokens):
+    if "IFS" in counts:
         return None
-    return {name for name, count in counts.items()
-            if (loop and count > 1) or re.search(r"\$\{" + name + r":?=", command)
-            or any(t == name or t.startswith((name + "=", name + "+=", name + "[")) for t in tokens)}
+    named |= set(re.findall(r"\$\{(\w+):?=", command)) | SHELL_SET | written_names("\n".join(texts))
+    return {name for name, count in counts.items() if name in named or (loop and count > 1)}
 
 
 def record_assignments(words: list[str], env: dict[str, str], unknown: set[str] | None, trusted: bool) -> bool:
@@ -726,6 +861,9 @@ def check_mkdir(target: str) -> str | None:
     if ".." in target.split("/"):
         return f"mkdir target '{target}' contains '..'"
     if UNSAFE.search(target):
+        # Reason (dotfiles#57 item 9): a default or pattern word holding '..' (`${E:-..}`) reaches past the prefix.
+        if re.search(r"\$\{[^}]*\.\.", target):
+            return f"mkdir target '{target}' has '..' inside a ${{ }} expansion"
         # Reason: loop variables ("for r in ...; mkdir -p /workspaces/x/$r-src") cannot be resolved statically;
         # creation is harmless when the literal part before the first expansion already sits inside a root.
         prefix = os.path.dirname(target[:UNSAFE.search(target).start()])

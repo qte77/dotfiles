@@ -147,18 +147,26 @@ Hidden commands and changed variables (2026-12-03, dotfiles#51):
     untrusted. Behind `||`, before `&` or `|`, or at or after the start of a loop, conditional, `{ }` group,
     `( )` subshell or `coproc`, the name is untrusted for the rest of the command.
   - Any other word naming it, wherever it stands, untrusts it (`export`, `declare`, `read`, `for`,
-    `unset`, `printf -v`, `+=`, `NAME[i]=`, `${NAME:=}`). So does a second assignment inside a loop.
+    `unset`, `printf -v`, `+=`, `NAME[i]=`, `${NAME:=}`), also when an option or redirect is attached
+    (`printf -vD`, `read -aD`, `unset D</dev/null`). So does a second assignment inside a loop.
+  - So does a write inside code bash evaluates: `$( )`, backticks, `<( )`, `${ }` and `NAME=( )` bodies
+    (an assignment there may sit in a subshell or be cut apart by the segment split), arithmetic (`((D++))`,
+    `$((D=7))`, `$[D=5]`, `${a[D=5]}`, `let D++`) and a descriptor stored in it (`exec {D}>f`). Plain
+    arguments are not searched (`python3 -c 'd=1'`).
+  - Names bash sets itself (`PWD`, `OLDPWD`, `_`, `REPLY`, `BASH_REMATCH`, `OPTARG` and the like) are never
+    trusted.
   - A variable-setting builtin given a name built by expansion (`printf -v $Y`, `read $Y`, `export $Y=...`)
     can set any name, so it turns off variable tracking for the whole command.
   - A value with whitespace is not used, since an unquoted `$NAME` splits it.
-  - `eval`, `source`, `.`, a nameref (`declare -n`) or any `IFS` write turns off variable tracking for
-    the whole command.
+  - `eval`, `source`, `.`, a nameref (`declare -n`), `${!x:=}`, a `trap` for any condition but `EXIT` (it may
+    run between segments) or any `IFS` write turns off variable tracking for the whole command. So does
+    such a command word written as `$'eval'`, or as a variable the command assigns it to (`C=eval; $C ...`).
   - A target that uses an untrusted name asks for every command, `mkdir` included: its value may hold
     `..`, so the literal-prefix rule for `mkdir` does not apply (`D=../../etc; export D;
-    mkdir -p /tmp/x/$D` asks). A name the command never assigns, such as a loop variable, still follows
-    that rule.
+    mkdir -p /tmp/x/$D` asks). So does any other `${ }` form of a name the command assigns (`${D:-q}`,
+    `${D%x}`, `${D[0]}`), an indirect `${!x}`, and a `${ }` holding `..`. A name the command never assigns,
+    such as a loop variable, still follows that rule (`${l%%:*}`).
   - This errs towards asking, e.g. `d=...; for w in a b c d` asks for a later `$d`.
-  - Arithmetic writes such as `((D++))` are not tracked as writes.
 
 ## Changing it
 
