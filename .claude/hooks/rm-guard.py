@@ -40,7 +40,14 @@ WRAPPER_ARG = re.compile(r"^[+-]?\d+(\.\d+)?[smhd]?$")
 # (`2>/tmp/e rm ...`, `< f trap ...`), so command_word() skips it; a bare operator (`2> f`) also takes the next word.
 # A `<(` or `>(` is a process substitution, not a redirect.
 REDIRECT_WORD = re.compile(r"(?:\d+|\{\w+\})?(?:<<<|<<-?|>>|<>|>\||&>>?|[<>]&?)(?!\()")
-FD_REDIRECT = re.compile(r"(?<![\w/&|>])(?:\d*>>?&\d+-?|&>>?\s*/dev/null|\d*>>?\s*/dev/null)(?![\w/])")
+# Reason (#62 review B1, B3): that skip is exact only for a target that is one plain word, bare or attached; a heredoc
+# delimiter may also be quoted. It is read before quote removal, since `<<<''` and `>\|` lex like a bare `<<<` and
+# `>|`. Any other redirect word at a word start (an `&` dup, a quoted, escaped or empty target, an expansion, a
+# process substitution) is marked, and command_word() does not guess the command word past it.
+PLAIN_TARGET = re.compile(r"[ \t]*[\w./:@%+,=~-]+(?=[ \t\r\n;&|)]|$)")
+PLAIN_DELIMITER = re.compile(r"[ \t]*(?:'[\w.-]+'|\"[\w.-]+\"|\\?[\w.-]+)(?=[ \t\r\n;&|)]|$)")
+# Reason (#62 review B1): not after `}`, so `{fd}>&2` stays whole instead of leaving `{fd}` as the command word.
+FD_REDIRECT = re.compile(r"(?<![\w/&|>}])(?:\d*>>?&\d+-?|&>>?\s*/dev/null|\d*>>?\s*/dev/null)(?![\w/])")
 NULL_REDIRECT = re.compile(r"^\d*>>?(/dev/null|&\d)$")
 UNSAFE = re.compile(r"[$`~{}()<>*?\[\]]")
 GLOB_ONLY = re.compile(r"[*?\[\]]")
@@ -406,11 +413,37 @@ def strip_comments(command: str) -> tuple[str, bool]:
 # back afterwards, so only an unquoted operator can end a segment.
 PROTECT = {c: chr(0xE000 + i) for i, c in enumerate(";&|\n")}
 RESTORE = {v: k for k, v in PROTECT.items()}
+# Marks a redirect word that is not plain; segments() drops it and returns the word as an UnreadRedirect.
+MARK = chr(0xE004)
+RESERVED = {*RESTORE, MARK}
+
+
+class UnreadRedirect(str):
+    """A redirect word whose target is not one plain word; command_word() does not guess the command word past it."""
+
+
+# The command word after an UnreadRedirect: a segment asks when any later word is one of UNREAD_ASKS, and no name in
+# the command is trusted, since that word may be a builtin that sets names (`printf -v`, `read`, `source`).
+UNREAD_COMMAND = "<unread redirect>"
+UNREAD_ASKS = COMMANDS | {"trap", "eval"}
+
+
+def unread_redirect(command: str, i: int) -> int:
+    """For a word starting at i: the index of the first < or > of a redirect there that is not plain, else -1."""
+    m = REDIRECT_WORD.match(command, i)
+    if not m:
+        return -1
+    op = m.group().lstrip("0123456789")
+    target = PLAIN_DELIMITER if op in ("<<", "<<-") else PLAIN_TARGET
+    if op.endswith("&") or not target.match(command, m.end()):
+        return i + re.search(r"[<>]", m.group()).start()
+    return -1
 
 
 def protect_operators(command: str) -> str:
-    """Swap ;&| and newline inside quotes or after a backslash for stand-ins (same quote rules as strip_comments)."""
-    out, quote, i, n = [], "", 0, len(command)
+    """Swap ;&| and newline inside quotes or after a backslash for stand-ins (same quote rules as strip_comments),
+    keep `>|`, `>&` and `<&` in one word, and mark a redirect word that is not plain (see unread_redirect)."""
+    out, quote, i, n, mark = [], "", 0, len(command), -1
     while i < n:
         ch = command[i]
         if ch == "\\" and quote != "'" and i + 1 < n:
@@ -426,8 +459,13 @@ def protect_operators(command: str) -> str:
         else:
             if ch in "'\"":
                 quote = ch
-            # Reason (dotfiles#61 P1): `>|` is the clobbering redirect, not a pipe.
-            out.append(PROTECT[ch] if ch == "|" and out and out[-1] == ">" else ch)
+            elif mark < i and (not out or out[-1] in " \t\r\n(;&|"):
+                mark = unread_redirect(command, i)
+            if i == mark:
+                out.append(MARK)
+            # Reason (dotfiles#61 P1, #62 review B1): `>|` is the clobbering redirect, not a pipe, and `>&f` or `<&3`
+            # is one redirect, not a background operator.
+            out.append(PROTECT[ch] if ch in "|&" and out and out[-1] in ("<", ">") else ch)
         i += 1
     return "".join(out)
 
@@ -438,7 +476,7 @@ def segments(command: str) -> tuple[list[list[str]], list[str]] | None:
 
     The caller must reject input that already holds a stand-in (analyze() does), or it is read as an operator.
     """
-    assert not any(c in RESTORE for c in command), "stand-in in input: the caller must reject it first"
+    assert not any(c in RESERVED for c in command), "stand-in in input: the caller must reject it first"
     lexer = shlex.shlex(protect_operators(command), posix=True, punctuation_chars=";&|\n")
     lexer.whitespace = " \t\r"
     lexer.whitespace_split = True
@@ -460,7 +498,8 @@ def segments(command: str) -> tuple[list[list[str]], list[str]] | None:
             if ops:
                 ops[-1] += token
         else:
-            words.append("".join(RESTORE.get(c, c) for c in token))
+            word = "".join(RESTORE.get(c, c) for c in token)
+            words.append(UnreadRedirect(word.replace(MARK, "")) if MARK in word else word)
     if words:
         parsed.append(words)
         ops.append("")
@@ -766,7 +805,7 @@ def segment_names(words: list[str], heads: dict[str, set[str]]) -> tuple[set[str
     """For a segment that is not a plain assignment: the names it may write and the code text it evaluates (`let`
     operands); None when it may change any name or how values split (an IFS write)."""
     cmd, operands, _, _ = command_word(words)
-    cmd = effective_command(cmd, heads)
+    cmd = None if cmd == UNREAD_COMMAND else effective_command(cmd, heads)
     tokens = [t.lstrip("({") for w in words for t in w.split()]
     if cmd is None or untrusts_all(cmd, operands) or any(
             t == "IFS" or t.startswith(("IFS=", "IFS+=", "IFS[")) for t in tokens):
@@ -858,24 +897,26 @@ def track_cd(words: list[str], cwd: str | None) -> str | None:
 
 
 def command_word(words: list[str]) -> tuple[str, list[str], bool, bool]:
-    """Skip wrappers, keywords, assignments and wrapper arguments; return (cmd, operands, via_xargs, saw_wrapper)."""
-    words = list(words)
+    """Skip wrappers, keywords, assignments, wrapper arguments and redirects; return (cmd, operands, via_xargs,
+    saw_wrapper). cmd is UNREAD_COMMAND after a redirect word that is not plain, with the words after it as operands."""
     via_xargs = saw_wrapper = False
-    while words:
-        if redirect := REDIRECT_WORD.match(words[0].lstrip("(")):
-            bare = redirect.end() == len(words[0].lstrip("("))
-            words = words[2:] if bare else words[1:]
+    # Reason (#62 review B4): one index, not a new list per skipped word, so a run of redirects stays linear.
+    i = 0
+    while i < len(words):
+        if isinstance(words[i], UnreadRedirect):
+            return UNREAD_COMMAND, words[i + 1:], via_xargs, saw_wrapper
+        lead = words[i].lstrip("(")
+        if redirect := REDIRECT_WORD.match(lead):
+            i += 2 if redirect.end() == len(lead) else 1
             continue
-        word = words[0].lstrip("({")
+        word = words[i].lstrip("({")
         if word and not (word in WRAPPERS or word in KEYWORDS or "=" in word
                          or word.startswith("-") or WRAPPER_ARG.match(word)):
-            words[0] = word
-            break
+            return os.path.basename(word), words[i + 1:], via_xargs, saw_wrapper
         via_xargs = via_xargs or word == "xargs"
         saw_wrapper = saw_wrapper or word in WRAPPERS
-        words.pop(0)
-    cmd = os.path.basename(words[0]) if words else ""
-    return cmd, words[1:], via_xargs, saw_wrapper
+        i += 1
+    return "", [], via_xargs, saw_wrapper
 
 
 def collect_targets(cmd: str, operands: list[str], env: dict[str, str]) -> tuple[list[str], str | None]:
@@ -997,6 +1038,10 @@ def check_target(cmd: str, target: str, cwd: str | None) -> str | None:
 def outside_target(words: list[str], env: dict[str, str] | None = None, cwd: str | None = None) -> str | None:
     """Return a reason when this rm/rmdir/mkdir/mv touches something outside ROOTS, else None."""
     cmd, operands, via_xargs, saw_wrapper = command_word(words)
+    if cmd == UNREAD_COMMAND:
+        if names_command(operands, UNREAD_ASKS):
+            return "a redirect before the command word is not read as bash reads it, and a guarded command follows"
+        return None
     if cmd not in COMMANDS:
         # Reason: ANSI-C or locale quoting (`$'rm'`, `r$'m'`, `$"rm"`) reaches shlex as `$rm`; bash runs rm.
         if cmd.replace("$", "") in COMMANDS:
@@ -1086,7 +1131,7 @@ def untracked_directory(parsed: list[list[str]], command: str) -> bool:
     # Reason: a subshell, pushd, popd, a sourced script or a wrapper option that changes directory moves the
     # directory in ways not tracked here.
     return bool(any(w.startswith("(") for words in parsed for w in words)
-                or any(command_word(words)[0] in (".", "source") for words in parsed)
+                or any(command_word(words)[0] in (".", "source", UNREAD_COMMAND) for words in parsed)
                 or any(re.search(r"\b(pushd|popd)\b", t) or CHDIR_OPTION.search(t) for t in texts)
                 # Reason: a cd on its own line can follow an operator, keyword, function or heredoc on an
                 # earlier line, which the per-line check below cannot see.
@@ -1230,10 +1275,10 @@ def walk(command: str, cwd: str | None, depth: int, fed: bool, linked: bool = Fa
     # Reason: shlex splits "2>&1" on '&' into a fake operator and operand; fd duplications and /dev/null
     # redirects never name a target, so remove them before lexing.
     command = FD_REDIRECT.sub(" ", command)
-    if any(c in RESTORE for c in command):
+    if any(c in RESERVED for c in command):
         # Reason: a stand-in already in the input cannot be told from a protected operator, so the command is not
         # split at all: a guarded name anywhere in it denies (rm, rmdir, mv) or asks (mkdir).
-        reason = "command contains a reserved character (U+E000 to U+E003); remove it"
+        reason = "command contains a reserved character (U+E000 to U+E004); remove it"
         return [Deny(reason) if re.search(r"\b(rm|rmdir|mv)\b", unquote(command) + "\n" + dequote(command))
                 else reason]
     if (split := segments(command)) is None:

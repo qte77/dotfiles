@@ -170,7 +170,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `.claude/hooks/rm-guard.py` (#61, from the review of #60). Each case below has a test row in `rm-guard-test.sh`:
   - A redirect before the command word (`2>/tmp/e rm -rf /workspaces/q`, `< f mv ...`, `>|f rm ...`, `&>f rm ...`,
     `{fd}>f rm ...`, `2> f rm ...`) hid the command, which bash still runs, so it passed; the command after it is
-    now checked, also for `trap` and `eval` after such a redirect.
+    now checked, also for `trap` and `eval` after such a redirect. Only plain forms are skipped this way (review of
+    #62): after any other redirect, such as `>&f`, `N>&$X`, `>\|`, `<<<''` or a target holding `$( )`, the hook does
+    not guess the command word and asks when a later word is `rm`, `rmdir`, `mv`, `mkdir`, `trap` or `eval`.
+  - A long run of redirects before the command word is read in linear time (40,000 `> e ` in under 6 seconds).
   - The `${ }` scans in `expand`, the `mkdir` `..` check and the `${!x:=}` check are linear; a long run of unclosed
     `${` took 23 to 92 seconds at 240,000 to 300,000 characters.
   - `UID`, `EUID`, `PPID`, `BASHOPTS`, `SHELLOPTS` and `BASH_VERSINFO` (read-only, so bash refuses the

@@ -42,9 +42,15 @@ Parser hardening (2026-11-22, from a security review): shell comments are stripp
 operand), backslash-newline continuations are joined first, operands with control characters ask, a wrapper whose
 options take values (`timeout -s KILL rm`, `env -u X rm`) asks when the command word is uncertain, any `rm`/`rmdir`
 after an `ln` or `cp -s` in the same command asks, and a cache target that is a symlink asks. A `$(mktemp ...)` result always asks (it is empty when mktemp
-fails, and later rebinding is hard to track). fd redirects (`2>&1`, `>/dev/null`) are removed before parsing. Any
-other redirect before the command word (`2>/tmp/e rm ...`, `< f mv ...`, `>|f rm ...`, `2> f rm ...`) is skipped, so
-the command after it is still checked (dotfiles#61).
+fails, and later rebinding is hard to track). fd redirects (`2>&1`, `>/dev/null`) are removed before parsing. A
+redirect before the command word is skipped, so the command after it is still checked, only in these forms (dotfiles#61,
+review of #62): `N>file`, `N> file`, `<file`, `>>`, `&>`, `&>>`, `>|`, `<>`, `{fd}>`, `<<<word` and a heredoc opener,
+where the target is one plain word (letters, digits and `./:@%+,=~-`, attached or after spaces) and a heredoc
+delimiter may also be quoted (`<<'EOF'`). Any other redirect there (an `&` dup such as `>&f`, `N>&$X` or `{fd}>&2`, a
+quoted or escaped operator such as `>\|` or `<<<''`, an empty or quoted target, or a target holding `$( )`, backticks,
+`${ }`, `<( )` or `>( )`) is not read past: the hook does not guess the command word. That segment asks when any later
+word is `rm`, `rmdir`, `mv`, `mkdir`, `trap` or `eval` (by basename, quoted or not), and no variable in the command is
+trusted, since the real command word may be a builtin that sets names.
 
 Quoted operators (2026-11-30, from the review of dotfiles#42): only an unquoted `;`, `&`, `|` or newline ends a
 command. Inside quotes, or for `;`, `&` and `|` after a backslash, they stay part of an operand (a backslash before
@@ -52,7 +58,7 @@ a newline is a line continuation and is joined before parsing), so `rm -rf /tmp/
 checked as one `rm` with three operands. An empty operand (`""`, `''`) or one made only of those characters is
 denied: no real file has that name, and it was how a crafted command hid the operands after it. The check stops at
 that operand, so the operands after it are not examined; the whole command is denied.
-The parser marks quoted operators with the private-use characters U+E000 to U+E003, so a command that already
+The parser marks quoted operators and unread redirects with the private-use characters U+E000 to U+E004, so a command that already
 contains one is not parsed: it is denied when it names `rm`, `rmdir` or `mv`, asks when it names only `mkdir`, and
 passes when it names none (`echo <U+E000>`). The name is matched after joining backslash-newline continuations and
 removing quotes, backslashes and a `$` before a quote, so `r\m`, `m''v`, `r\<newline>m` and `$'rm'` count. A mere mention is enough: `git commit -m
@@ -161,7 +167,7 @@ Hidden commands and changed variables (2026-12-03, dotfiles#51):
     an unquoted heredoc body read by a builtin (`: <<EOF`) are not seen.
   - Names bash sets itself (`PWD`, `OLDPWD`, `_`, `REPLY`, `BASH_REMATCH`, `OPTARG` and the like), or whose
     assignment it refuses or ignores (`UID`, `EUID`, `PPID`, `BASHOPTS`, `SHELLOPTS`, `BASH_VERSINFO`,
-    `GROUPS`), are never trusted.
+    `GROUPS`, `COPROC_PID`), are never trusted.
   - A variable-setting builtin given a name built by expansion (`printf -v $Y`, `read $Y`, `export $Y=...`)
     can set any name, so it turns off variable tracking for the whole command.
   - A value with whitespace is not used, since an unquoted `$NAME` splits it.

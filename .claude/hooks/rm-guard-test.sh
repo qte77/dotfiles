@@ -318,13 +318,14 @@ check deny 'rm -rf /tmp/x ""'
 check deny 'mv /tmp/a/b "" /workspaces/q'
 check ask "rm -rf /tmp/x \$'\\n' /workspaces/q"
 check ask "rm -rf /tmp/x \$';' /workspaces/q"
-# --- a stand-in character (U+E000 to U+E003) in the input: deny with rm/rmdir/mv, ask otherwise (review B1)
+# --- a stand-in character (U+E000 to U+E004) in the input: deny with rm/rmdir/mv, ask otherwise (review B1)
 check deny $'rm -rf /tmp/x \uE000 /workspaces/q'
 check deny $'timeout 30 rm -rf /tmp/x /workspaces/q \uE000'
 check deny $'echo \uE000; timeout 30 rm -rf /tmp/x /workspaces/q'
 check deny $'echo \'\uE000\' && nice -n 5 rm -rf /workspaces/q'
 check deny $'env -u X rm -rf /tmp/x/\uE001 /workspaces/q'
 check deny $'timeout 30 mv /tmp/a/b /workspaces/q \uE003'
+check deny $'rm -rf /tmp/x/y \uE004'
 check deny $'rmdir /tmp/x/y \uE002'
 check ask $'mkdir -p /tmp/x/\uE000'
 check deny $'mkdir -p /tmp/x; r\\m notes.md \uE000'
@@ -664,6 +665,58 @@ check ask "D=/tmp/x; N=D; 2>/tmp/x/e eval \${N}=/workspaces/q; rm -rf \$D/y" /tm
 check deny "2>/tmp/x/err rm -rf r131" /tmp
 check pass "2>/tmp/x/err rm -rf /tmp/x/y" /tmp
 check pass ">/tmp/x/o echo hi" /tmp
+check ask "<<EOF rm -rf /workspaces/q${nl}x${nl}EOF" /tmp
+check ask "<<-EOF rm -rf /workspaces/q${nl}x${nl}EOF" /tmp
+check ask "<<'EOF' rm -rf /workspaces/q${nl}x${nl}EOF" /tmp
+check pass "<<EOF rm -rf /tmp/x/y${nl}x${nl}EOF" /tmp
+check ask "&>>/tmp/x/o rm -rf /workspaces/q" /tmp
+check ask "{fd}> /tmp/x/o rm -rf /workspaces/q" /tmp
+check ask "<<< w rm -rf /workspaces/q" /tmp
+check ask "< /tmp/x/f mv /workspaces/q /tmp/x/q" /tmp
+check ask "2> /tmp/x/e trap ':;D=/workspaces/q' DEBUG; D=/tmp/x; rm -rf \$D/y" /tmp
+# a process substitution is a word, not a redirect: bash runs /dev/fd/N as the command
+check pass "<(echo a) rm -rf /workspaces/q" /tmp
+# #62 review B1, B3: any other redirect before the command word (an & dup; a quoted, escaped or empty target; an
+# expansion or process substitution) is not read past: the segment asks when a later word is rm, rmdir, mv, mkdir,
+# trap or eval, and no name in the command is trusted
+check ask ">&/tmp/x/e rm -rf /workspaces/q" /tmp
+check ask ">& /tmp/x/e rm -rf /workspaces/q" /tmp
+check ask ">&/tmp/x/e mv /workspaces/q /tmp/x/q" /tmp
+check ask ">&/tmp/x/e mkdir -p /home/vscode/zz/q" /tmp
+check ask "X=1; 2>&\$X rm -rf /workspaces/q" /tmp
+check ask "{fd}>&2 rm -rf /workspaces/q" /tmp
+check ask ">&/tmp/x/e trap ':;D=/workspaces/q' DEBUG; D=/tmp/x; rm -rf \$D/y" /tmp
+check ask "D=/tmp/x; N=D; >&/tmp/x/e eval \${N}=/workspaces/q; rm -rf \$D/y" /tmp
+check ask "env >&/tmp/x/e rm -rf /workspaces/q" /tmp
+check ask "timeout 5 >&/tmp/x/e rm -rf /workspaces/q" /tmp
+check ask ">\$(echo /tmp/x/a) rm -rf /workspaces/q" /tmp
+check ask "> \$(echo /tmp/x/a) rm -rf /workspaces/q" /tmp
+check ask ">\`echo /tmp/x/a\` rm -rf /workspaces/q" /tmp
+check ask "> \${x:- /tmp/x/a } rm -rf /workspaces/q" /tmp
+check ask "> /tmp/x/\$(( 1 + 1 )) rm -rf /workspaces/q" /tmp
+check ask "<<<\$(echo a b) rm -rf /workspaces/q" /tmp
+check ask "< <(echo a b) rm -rf /workspaces/q" /tmp
+check ask "2> >(cat >&2) rm -rf /workspaces/q" /tmp
+check ask ">\$(echo /tmp/x/a) trap ':;D=/workspaces/q' DEBUG; D=/tmp/x; rm -rf \$D/y" /tmp
+check ask "D=/tmp/x; N=D; >\$(echo /tmp/x/a) eval \${N}=/workspaces/q; rm -rf \$D/y" /tmp
+check ask "<<<'' rm -rf /workspaces/q" /tmp
+check ask '<<<"" rm -rf /workspaces/q' /tmp
+check ask '>\| rm -rf /workspaces/q' /tmp
+check ask ">'|' rm -rf /workspaces/q" /tmp
+check ask '>\> rm -rf /workspaces/q' /tmp
+check ask '>\& rm -rf /workspaces/q' /tmp
+check ask "2>'>' mv /workspaces/q /tmp/x/q" /tmp
+check ask "<<<'' trap ':;D=/workspaces/q' DEBUG; D=/tmp/x; rm -rf \$D/y" /tmp
+check ask ">\\| trap ':;D=/workspaces/q' DEBUG; D=/tmp/x; rm -rf \$D/y" /tmp
+check ask "D=/tmp/x; N=D; >\\| eval \${N}=/workspaces/q; rm -rf \$D/y" /tmp
+check ask "D=/tmp/x; N=D; <<<'' printf -v \$N %s /workspaces/q; rm -rf \$D/y" /tmp
+check ask "</bin/rm >&/tmp/x/o rmdir /workspaces/q" /tmp
+check ask "</bin/rm < <(echo a b) rm -rf /workspaces/q" /tmp
+check ask "</usr/bin/mv >\$(echo /tmp/x/o) rm -rf /workspaces/q" /tmp
+check ask "2>/tmp/x/rm >&/tmp/x/o rm -rf /workspaces/q" /tmp
+check ask ">| env >\$(echo /tmp/x/o) rm -rf /workspaces/q" /tmp
+check pass "<<<'' echo hi; >\$(echo /tmp/x/o) ls" /tmp
+check pass "ls >&/tmp/x/e; rm -rf /tmp/x/y" /tmp
 # 7, more forms: clustered options, source and trap held in a variable, a wrapper before it, a quoted -v name
 check pass "G='gh api'; D=/tmp/x; \$G repos; rm -rf \$D/y" /tmp
 check ask "D=/tmp/x; read -raD <<< /workspaces/q; rm -rf \$D/y" /tmp
@@ -700,6 +753,8 @@ check pass "D=/tmp/x; (( ((1))+(D=1) )); rm -rf \$D/workspaces/q" /tmp
 check pass "D=/tmp/x; a=(1); unset 'a[(D=1)]'; rm -rf \$D/workspaces/q" /tmp
 check pass "read D <<< ..; mkdir -p /tmp/x/\${D%x}/q" /tmp
 check pass "mkdir -p /tmp/x/.\${E:-.}/q" /tmp
+# eval is not seen (rm-guard.md, How it is built); a plain redirect before it is skipped exactly (#62 review B3)
+check pass "</bin/rm eval rm -rf /workspaces/q" /tmp
 check pass "D=; : <<EOF${nl}\${D:=/../workspaces/q}${nl}EOF${nl}rm -rf /tmp/x\$D" /tmp
 # nested fed heredocs stay fast: each distinct text is checked once per command
 nest="$q"
@@ -722,20 +777,22 @@ for pr in '|<<! ' '<<|-! <<' '<|&! <'; do
   ms=$((($(date +%s%N) - t0) / 1000000))
   [ "$ms" -lt 1000 ] || { fail=1; echo "FAIL slow: 40 repeats of '${pr#*|}' took $ms ms"; }
 done
-# the ${ } scans stay linear (#61 N7): an opener with no closer, repeated to about 300,000 characters; the command
-# goes through a file because one argument is capped near 131,000 characters
-for shape in "rm -rf /workspaces/q '|\${a " "mkdir /tmp/x/'|\${a-" "rm -rf /workspaces/q; : '|\${!a["; do
-  want=ask; [ "${shape%%|*}" = "mkdir /tmp/x/'" ] && want=pass
-  s=${shape%%|*}
-  for _ in $(seq 60000); do s+=${shape#*|}; done
-  s+="'"
+# the ${ } scans (#61 N7) and the redirect skip (#62 review B4) stay linear: a shape repeated to 160,000 to 300,000
+# characters (count|prefix|repeat|suffix); the command goes through a file because one argument is capped near
+# 131,000 characters
+for shape in "60000|rm -rf /workspaces/q '|\${a |'" "60000|mkdir /tmp/x/'|\${a-|'" \
+    "60000|rm -rf /workspaces/q; : '|\${!a[|'" "40000||> e |rm -rf /workspaces/q"; do
+  IFS='|' read -r count s rep suffix <<<"$shape"
+  want=ask; [ "$s" = "mkdir /tmp/x/'" ] && want=pass
+  for _ in $(seq "$count"); do s+=$rep; done
+  s+=$suffix
   printf '%s' "$s" >"$tmp/long"
   t0=$(date +%s%N)
   out=$(jq -cn --rawfile c "$tmp/long" '{tool_name:"Bash",tool_input:{command:$c},cwd:"/tmp"}' \
     | python3 -I "$hook" 2>"$err"); rc=$?
   ms=$((($(date +%s%N) - t0) / 1000000))
-  verdict "$want" "'${shape#*|}' x 60000" "$out" "$rc"
-  [ "$ms" -lt 6000 ] || { fail=1; echo "FAIL slow: ${#s} characters of '${shape#*|}' took $ms ms"; }
+  verdict "$want" "'$rep' x $count" "$out" "$rc"
+  [ "$ms" -lt 6000 ] || { fail=1; echo "FAIL slow: ${#s} characters of '$rep' took $ms ms"; }
 done
 # input of the wrong shape answers "ask" through the internal-error path instead of crashing
 check_raw error ''
