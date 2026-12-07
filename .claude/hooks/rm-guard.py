@@ -1302,6 +1302,22 @@ def untracked_directory(parsed: list[list[str]], command: str) -> bool:
                 or any(w != "cd" and w.replace("$", "") == "cd" for w in (ws[0].lstrip("({") for ws in parsed)))
 
 
+def link_reasons(names: set[str], symlinked: bool, moved: bool, linked: bool) -> tuple[list[str], bool]:
+    """Ask reasons for a segment run after a symlink or a move earlier in the same command, and whether its target
+    check can be skipped. names: the base names of the segment's words."""
+    # Reason: a symlink made, or a path moved, earlier in the same command is not in place yet when realpath runs
+    # (dotfiles#63 review B1: `mv d1 d2 && rm -rf d2/link/x` resolves d2/link inside the root).
+    if names & {"rm", "rmdir", "mv"} and (moved or (symlinked or linked) and "mv" in names):
+        # Reason: the target is still checked, so a relative target keeps its deny.
+        return ["a path is moved earlier in the same command" if moved
+                else "a symlink is created in the same command"], False
+    if (symlinked or linked) and names & {"rm", "rmdir"}:
+        # Reason (#59 review B2): a symlink from another part of the command (linked) adds the ask but still
+        # checks the target, so a relative target in a data body keeps its deny.
+        return ["a symlink is created in the same command"], symlinked
+    return [], False
+
+
 def segment_reasons(parsed: list[list[str]], ops: list[str], command: str, cwd: str | None,
                     fed: bool = False, linked: bool = False) -> list[str]:
     """Walk the segments in order, tracking literal assignments, cd and symlink creation; collect ask reasons.
@@ -1338,20 +1354,13 @@ def segment_reasons(parsed: list[list[str]], ops: list[str], command: str, cwd: 
         if words[0].lstrip("({") == "cd":
             cwd = None if untracked else track_cd([w.lstrip("({") for w in words], cwd)
             continue
-        # Reason: a symlink made, or a path moved, earlier in the same command is not in place yet when realpath runs
-        # (dotfiles#63 review B1: `mv d1 d2 && rm -rf d2/link/x` resolves d2/link inside the root).
         names = {os.path.basename(w) for w in words}
         if makes_symlink(words):
             symlinked = True
-        elif names & {"rm", "rmdir", "mv"} and (moved or (symlinked or linked) and "mv" in names):
-            # Reason: the target is still checked, so a relative target keeps its deny.
-            reasons.append("a path is moved earlier in the same command" if moved
-                           else "a symlink is created in the same command")
-        elif (symlinked or linked) and names & {"rm", "rmdir"}:
-            reasons.append("a symlink is created in the same command")
-            # Reason (#59 review B2): a symlink from another part of the command (linked) adds the ask but still
-            # checks the target, so a relative target in a data body keeps its deny.
-            if symlinked:
+        else:
+            found, skip = link_reasons(names, symlinked, moved, linked)
+            reasons += found
+            if skip:
                 continue
         moved = moved or "mv" in names
         reason = outside_target(words, env, cwd)
