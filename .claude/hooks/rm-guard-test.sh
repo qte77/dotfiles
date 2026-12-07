@@ -336,7 +336,7 @@ check deny 'rm -rf /tmp/x ""'
 check deny 'mv /tmp/a/b "" /workspaces/q'
 check ask "rm -rf /tmp/x \$'\\n' /workspaces/q"
 check ask "rm -rf /tmp/x \$';' /workspaces/q"
-# --- a stand-in character (U+E000 to U+E004) in the input: deny with rm/rmdir/mv, ask otherwise (review B1)
+# --- a stand-in character (U+E000 to U+E006) in the input: deny with rm/rmdir/mv, ask otherwise (review B1)
 check deny $'rm -rf /tmp/x \uE000 /workspaces/q'
 check deny $'timeout 30 rm -rf /tmp/x /workspaces/q \uE000'
 check deny $'echo \uE000; timeout 30 rm -rf /tmp/x /workspaces/q'
@@ -345,6 +345,8 @@ check deny $'env -u X rm -rf /tmp/x/\uE001 /workspaces/q'
 check deny $'timeout 30 mv /tmp/a/b /workspaces/q \uE003'
 check deny $'rm -rf /tmp/x/y \uE004'
 check deny $'rmdir /tmp/x/y \uE002'
+check deny $'rm -rf /tmp/x/y \uE005'
+check ask $'mkdir -p /tmp/x/\uE006'
 check ask $'mkdir -p /tmp/x/\uE000'
 check deny $'mkdir -p /tmp/x; r\\m notes.md \uE000'
 check deny $'mkdir -p /tmp/x \uE000; m\'\'v a b'
@@ -605,8 +607,8 @@ check deny "bash <<'EOF'${nl}ln -s /workspaces /tmp/x/l${nl}EOF${nl}rm -rf r131"
 for feed in "bash <<< '$q'" "cat <<< '$q' | bash" ". /dev/stdin <<< '$q'"; do
   check ask "$feed" /tmp
 done
-# review of #62 item 6: a here-string asks only where what receives it may be a shell (its own segment and the
-# pipeline after it, a compound it closes, a command word that is not literal or is hidden behind a redirect)
+# review of #62 item 6 and round 2: with a shell named in the command, a here-string passes only when a listed
+# filter or a plain `while read` loop receives it and its output stays on the screen; everything else asks
 for feed in "{ bash; } <<< '$q'" "(bash) <<< '$q'" "while :; do bash; done <<< '$q'" "exec <<< '$q'; bash" \
     "f() { bash; }; f <<< '$q'" "setsid bash <<< '$q'" "tee >(bash) <<< '$q'" "sudo -s <<< '$q'" \
     "env bash <<< '$q'" "\$C <<< '$q'; bash /tmp/x/t.sh" "source /dev/stdin <<< '$q'" "eval \"\$(cat <<< '$q')\"" \
@@ -617,8 +619,6 @@ done
 check pass "grep -c rm <<< '$q'; bash /tmp/x/t.sh" /tmp
 check pass "grep x <<< \"\$s\"; bash /tmp/x/t.sh; mkdir -p /tmp/x/y" /tmp
 check pass "while read l; do echo \"\$l\"; done <<< '$q'; sh /tmp/x/t.sh" /tmp
-check pass "python3 - <<< 'print(1)'; bash /tmp/x/t.sh; mkdir -p /tmp/x/y" /tmp
-check pass "cat <<< '$q' && bash /tmp/x/t.sh" /tmp
 # a here-string inside a group, loop, subshell or substitution: its output leaves by a way the segments do not show
 for feed in "(bash; cat /dev/null) <<< '$q'" "(bash; cat ) <<< '$q'" "{ cat <<< '$q'; } | bash" \
     "(cat <<< '$q'; true) | bash" "for i in 1; do cat <<< '$q'; done | sh" \
@@ -628,8 +628,62 @@ for feed in "(bash; cat /dev/null) <<< '$q'" "(bash; cat ) <<< '$q'" "{ cat <<< 
   check ask "$feed" /tmp
 done
 check pass "if true; then :; fi; grep -c rm <<< '$q'; bash /tmp/x/t.sh" /tmp
-# known gap: a value read from a here-string and run later (read, mapfile) is not followed
-check pass "read x <<< '$q'; eval \"\$x\"" /tmp
+# review of #62 round 2 (B2, N3): any other receiver, a pipe or output redirect leaving the receiver, a process
+# substitution, or exec, coproc, tee, dd, a wrapper, alias, hash or PATH anywhere in the command asks
+for feed in "cat <<< '$q' | { true; bash; }" "cat <<< '$q' | ( true; bash )" \
+    "cat <<< '$q' | while read -r l; do bash -c \"\$l\"; done" "cat <<< '$q' | if true; then bash; fi" \
+    "cat <<< '$q' | cat | { cat; } | { true; sh; }" "cat <<< '$q' |& { true; bash; }" \
+    "cat <<<'$q'>/tmp/x/f4; bash /tmp/x/f4" "cat <<< '$q' >&/tmp/x/f5; bash /tmp/x/f5" \
+    "cat <<< '$q' 1<>/tmp/x/f6; bash /tmp/x/f6" "exec 3>/tmp/x/f11; cat <<< '$q' >&3; bash /tmp/x/f11" \
+    "tee <<< '$q' >(true; bash)" "exec -a foo <<< '$q'; bash" \
+    "exec 3> >(bash); cat <<< '$q' >&3; exec 3>&-; sleep 0.3" \
+    "coproc bash; cat <<< '$q' >&\${COPROC[1]}; sleep 0.3" \
+    "tee /tmp/x/f3 <<< '$q'; bash /tmp/x/f3" "dd of=/tmp/x/f7 <<< '$q'; bash /tmp/x/f7" \
+    "B=/bin/bash; setsid \$B <<< '$q'" "setsid \$'bash' <<< '$q'" "setsid b\$'as'h <<< '$q'" \
+    "setsid -w /bin/ba?h <<< '$q'; bash --version" "hash -p /bin/bash b; b <<< '$q'" \
+    "cp /bin/bash /tmp/x/b; /tmp/x/b <<< '$q'" "alias b=/bin/bash${nl}b <<< '$q'" \
+    "read -r c <<< '$q'; bash -c \"\$c\"" "read x <<< '$q'; eval \"\$x\"" \
+    "mapfile -t a <<< '$q'; bash -c \"\${a[0]}\"" \
+    "python3 - <<< 'print(1)'; bash /tmp/x/t.sh; mkdir -p /tmp/x/y" "cat <<< '$q' && bash /tmp/x/t.sh" \
+    "grep x <<< '$q' > /tmp/x/f; bash /tmp/x/f" "grep x <<< '$q' | bash" \
+    "grep x <<< '$q' 2>/tmp/x/e; bash /tmp/x/t.sh" "grep x <<< '$q' >&3; bash /tmp/x/t.sh" \
+    "sed e <<< '$q'; bash /tmp/x/t.sh" "sed 's/x/y/w /tmp/x/f' <<< '$q'; bash /tmp/x/f" \
+    "sed -i s/a/b/ /tmp/x/f <<< '$q'; bash /tmp/x/f" \
+    "sort -o /tmp/x/f <<< '$q'; bash /tmp/x/f" "uniq - /tmp/x/f <<< '$q'; bash /tmp/x/f" \
+    "hash -p /bin/bash grep; grep x <<< '$q'" "alias grep=/bin/bash${nl}grep x <<< '$q'" \
+    "PATH=/tmp/x grep x <<< '$q'; bash /tmp/x/t.sh" "/tmp/x/grep x <<< '$q'; bash /tmp/x/t.sh" \
+    "grep x <(cat) <<< '$q'; bash /tmp/x/t.sh" "env grep x <<< '$q'; bash /tmp/x/t.sh" \
+    "while read l; do cp /dev/stdin /tmp/x/f; done <<< '$q'; bash /tmp/x/f" \
+    "while read l; do \$l; done <<< '$q'; bash /tmp/x/t.sh" \
+    "while read l; do echo \"\$l\" > /tmp/x/f; done <<< '$q'; bash /tmp/x/f" \
+    "while read l; do echo \"\$l\"; done <<< '$q' | bash" "while read l; do eval \"\$l\"; done <<< '$q'" \
+    "while read l; do echo \"\$l\" | bash; done <<< '$q'" "while read \$v; do echo; done <<< '$q'; bash /tmp/x/t.sh"; do
+  check ask "$feed" /tmp
+done
+# review of #62 round 3: sed is not a listed filter; a filter or loop word that is not literal or a plain \$NAME (it may
+# run or re-read the value, or turn into an option); a name that redefines a command (BASH_CMDS, a nameref)
+for feed in "sed 's/a/b/' <<< '$q'; bash /tmp/x/t.sh" "v=e; sed \"\$v\" <<< '$q'; bash /tmp/x/t.sh" \
+    "sed \$'\\x65' <<< '$q'; bash /tmp/x/t.sh" "o=-o/tmp/x/f; sort \$o <<< '$q'; bash /tmp/x/f" \
+    "sort * <<< '$q'; bash /tmp/x/t.sh" "uniq * <<< '$q'; bash /tmp/x/t.sh" \
+    "while read l; do echo \$(\$l); done <<< '$q'; bash /tmp/x/t.sh" \
+    "while read l; do : \${c:=\$l}; done <<< '$q'; \$c; bash /tmp/x/t.sh" \
+    "while read -r l; do echo \"\${l@P}\"; done <<< '$q'; bash /tmp/x/t.sh" \
+    "while read -r l; do echo \"\$((l))\"; done <<< '$q'; bash /tmp/x/t.sh" \
+    "while read -r a b; do printf \$a \$b; done <<< '$q'; bash /tmp/x/t.sh" \
+    "grep \`echo x\` <<< '$q'; bash /tmp/x/t.sh" "BASH_CMDS[grep]=/bin/bash; grep -s <<< '$q'" \
+    "BASH_ALIASES[grep]=bash${nl}grep x <<< '$q'; bash /tmp/x/t.sh" "declare -n P=PATH; P=/tmp/x; grep x <<< '$q'; bash /tmp/x/t.sh" \
+    "grep x <<< '$q' >/dev/null.sh; bash /dev/null.sh"; do
+  check ask "$feed" /tmp
+done
+for feed in "grep x <<< \"\$s\"; bash /tmp/x/t.sh; mkdir -p /tmp/x/y" \
+    "while read l; do echo \"\$l\"; done <<< \"\$list\"; sh /tmp/x/x.sh; mkdir -p /tmp/x/y" \
+    "while IFS= read -r l; do printf '%s\n' \"\$l\"; done <<< '$q'; bash /tmp/x/t.sh" \
+    "grep -c \"\$p\" <<< '$q'; bash /tmp/x/t.sh" "while read -r a b; do echo \"\$a\" \"\${b}\"; done <<< '$q'; bash x.sh" \
+    "jq -r .a <<< '{}'; bash /tmp/x/t.sh; mkdir -p /tmp/x/y" "tr a-z A-Z <<< '$q'; bash /tmp/x/t.sh" \
+    "wc -l <<< '$q' 2>/dev/null; bash /tmp/x/t.sh" "sort -u <<< '$q'; bash /tmp/x/t.sh" \
+    "head -n 1 <<< '$q' 2>&1; bash /tmp/x/t.sh" "echo a | grep -c rm <<< '$q'; bash /tmp/x/t.sh"; do
+  check pass "$feed" /tmp
+done
 # known gap: a here-string is only checked when a shell, `.`, `source` or `eval` is named somewhere in the command
 check pass "C=bash; \$C <<< '$q'" /tmp
 # a body only the broad rule keeps (no shell on its own line) may be data, so its denies ask
@@ -676,6 +730,43 @@ check pass "D=zz; mkdir -p /tmp/x/\${D}/y" /tmp
 check pass "x=D; mkdir -p /tmp/x/\${!x}/y" /tmp
 check ask "D=../../home/vscode/zz; mkdir -p /etc/\${D:-q}" /tmp
 check ask "D=zz; rm -rf /tmp/x/\${D:-q}" /tmp
+# review of #62 round 2, N1: each alternative of a brace list is judged as a word of its own
+check ask "mkdir {/home/vscode/zz/a,/home/vscode/zz/b}" /tmp
+check ask "mkdir {/home/vscode/zz,/tmp/x/a}" /tmp
+check ask "mkdir -p /tmp/x/{a,../../../home/vscode/zz}" /tmp
+check ask "mkdir -p {a,../b}" /tmp
+check ask "mkdir -p /tmp/x/{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}" /tmp
+check pass "mkdir -p /tmp/x/{a,b}/{c,d}" /tmp
+check pass "mkdir -p {/tmp/x/a,/home/vscode/wt/b}" /tmp
+# review of #62 round 3: bash expands braces before the \$ in an alternative; a list the hook cannot split asks; the
+# limit counts the words the target expands to (64 pass, 128 ask)
+for cmd in "mkdir {/etc/a,\$HOME}" "mkdir {\$a,/etc/zz}" "mkdir -p {/home/vscode/zz,/tmp/x/\$x}" \
+    "mkdir {/etc/zz,x{}}" "mkdir {/etc/zz,\${x}}" "mkdir {/home/vscode/zz,{1..2}}" "mkdir {{1..2},/etc/zz}" \
+    "mkdir {/home/vscode/zz,\`true\`}" "mkdir {/etc/{a,\$x},c}" "mkdir -p /tmp/x/{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}"; do
+  check ask "$cmd" /tmp
+done
+check pass "mkdir -p /tmp/x/{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}" /tmp
+check pass "mkdir -p /tmp/x/{a,b,c}/{1,2,3}/{x,y,z}/{p,q}" /tmp
+check pass "mkdir -p /tmp/x/{a,\$x}" /tmp
+# accepted and owner-visible (rm-guard.md): $HOME, an exported name and a literal '..' after an expansion pass
+check pass "mkdir \$HOME/zz" /tmp
+check pass "export D=/home/vscode/zz; mkdir -p \$D" /tmp
+check pass "D=/home/vscode/zz; export D; mkdir \$D/a" /tmp
+check pass "mkdir /tmp/x/\$x/../../../home/vscode/zz" /tmp
+# review of #62 round 3: /proc/self and /dev/fd name the hook's own process, so they are never inside a root, whatever
+# the hook process cwd
+pushd /tmp >/dev/null || exit 1
+check ask "mkdir /proc/self/cwd/../zz" /home/vscode
+check ask "mkdir -p /proc/self/cwd/x" /tmp
+check ask "mkdir /proc/thread-self/cwd/../\$x" /tmp
+check ask "mkdir //proc/self/cwd/x" /tmp
+check ask "rm -rf /proc/self/cwd/x" /tmp
+check ask "rmdir /proc/self/cwd/x" /tmp
+check ask "mv /tmp/x/a /proc/self/cwd/b" /tmp
+# a cd into /proc or /dev leaves the working directory unknown
+check ask "cd /proc/self/cwd && rm -rf node_modules" /home/vscode
+check ask "cd /proc/self/cwd/ && rmdir __pycache__" /home/vscode
+popd >/dev/null || exit 1
 # a loop variable the command never assigns keeps the literal-prefix rule
 check pass "for l in a:b c:d; do mkdir -p /tmp/x/\${l%%:*}-src; done" /tmp
 # 6 (extra): an assignment inside a process substitution runs in a subshell
@@ -820,6 +911,37 @@ check ask "<<<w eval rm -rf /workspaces/q" /tmp
 check pass "<<<w trap 'rm -rf /workspaces/q' INT" /tmp
 check ask "D=/tmp/x; <<<w eval D=/workspaces; rm -rf \$D/q" /tmp
 check ask "D=/tmp/x; </bin/rm eval D=/workspaces; rm -rf \$D/q" /tmp
+# review of #62 round 2, B1: a redirect target that holds an operator, a redirect glued to an assignment, and a
+# $'..' command word behind an unread redirect: the command word is not read, and the guarded word asks
+for cmd in ">\$(true; echo /tmp/x/a) rm -rf /workspaces/q" "> \$(true && echo /tmp/x/a) rm -rf /workspaces/q" \
+    ">\$(echo /tmp/x/a | cat) rm -rf /workspaces/q" "2> >(cat | cat) rm -rf /workspaces/q" \
+    "< <(true; echo a) rm -rf /workspaces/q" "> /tmp/x/\$(( 1 | 2 )) rm -rf /workspaces/q" \
+    "> \${x:-/tmp/x/a;b} rm -rf /workspaces/q" ">\$(true${nl}echo /tmp/x/a) rm -rf /workspaces/q" \
+    ">\`true; echo /tmp/x/a\` rm -rf /workspaces/q" ">\$(case a in a) true;; esac) rm -rf /workspaces/q" \
+    "A=1>\$(echo /tmp/x/a) rm -rf /workspaces/q" "A=>\$(echo /tmp/x/a) rm -rf /workspaces/q" \
+    "A=''>\$(echo /tmp/x/a) rm -rf /workspaces/q" "A=1>&/tmp/x/e rm -rf /workspaces/q" \
+    "A=1>/tmp/x/e rm -rf /workspaces/q" ">&/tmp/x/e \$'rm' -rf /workspaces/q" \
+    ">\$(echo /tmp/x/a) r\$'m' -rf /workspaces/q" ">\$(true; echo /tmp/x/a) mkdir /etc/zz"; do
+  check ask "$cmd" /tmp
+done
+# review of #62 round 3: a bare { or ( in a redirect target is a plain character, so the target ends at the next blank
+# or operator; a blank or operator inside an array value or \$( ) of an assignment does not end that word
+for cmd in ">{;rm -rf /workspaces/q" "echo hi >/tmp/x/{ ; rm -rf /workspaces/q" \
+    "echo hi >/tmp/x/a{ && rm -rf /workspaces/q" "echo hi >/tmp/x/{a ; rm -rf /workspaces/q ; echo }" \
+    "echo hi >/tmp/x/{${nl}rm -rf /workspaces/q" "A=1>{;rm -rf /workspaces/q" "<<<{;rm -rf /workspaces/q" \
+    "cat x >>\$LOG{ || rm -rf /workspaces/q" ">{;mkdir /etc/zz" "true >/tmp/x/{ ; mv /workspaces/q /tmp/x/q" \
+    "A={>\$(true; echo /tmp/x/f) rm -rf /workspaces/q" "A=(a b)>/tmp/x/f rm -rf /workspaces/q" "A=(a b) rm -rf /workspaces/q" \
+    "A=\$(true; echo 1) rm -rf /workspaces/q" "A=(a b c) mv /workspaces/q /tmp/x/q" \
+    "A=\`echo a b\` rm -rf /workspaces/q" "A=\${x:-a b} rm -rf /workspaces/q" "A=\$((1 + 2)) rm -rf /workspaces/q" \
+    "A=(a b c)>\$(true; echo /tmp/x/f) rm -rf /workspaces/q" "A=\$(echo 1)>/tmp/x/e rm -rf /workspaces/q"; do
+  check ask "$cmd" /tmp
+done
+check pass "echo hi >/tmp/x/{a ; rm -rf /tmp/x/y" /tmp
+check pass "echo \$((1+2)) >/tmp/x/\$((1+2)).log; rm -rf /tmp/x/y" /tmp
+check pass "A=(a b) rm -rf /tmp/x/y" /tmp
+check pass ">\$(echo /tmp/x/a) echo hi; rm -rf /tmp/x/y" /tmp
+check pass ">\$(true; echo /tmp/x/a) echo hi; rm -rf /tmp/x/y" /tmp
+check pass "A=1>/tmp/x/o echo hi; rm -rf /tmp/x/y" /tmp
 check pass "D=; : <<EOF${nl}\${D:=/../workspaces/q}${nl}EOF${nl}rm -rf /tmp/x\$D" /tmp
 # nested fed heredocs stay fast: each distinct text is checked once per command
 nest="$q"

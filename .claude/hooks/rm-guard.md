@@ -28,7 +28,11 @@ first word (`then cd`, `{ cd`, `builtin cd`, `eval "cd ..."`). These words are a
 backslashes removed (`c\d`, `p''opd`); a `cd` word split by a `$` before a quote (`c$'d'`, `$'c'd`) or
 written as `$cd` also leaves the directory unknown. Any of them counts, even in a quoted message, so such
 commands can ask needlessly. The tracking is a best effort, not a proof: see "Not a security boundary" below. A relative target
-with `~`, `$VAR`, backticks or a glob still prompts. A relative target the parser cannot place also prompts
+with `~`, `$VAR`, backticks or a glob still prompts. A target under `/proc` or `/dev` is never inside a root:
+`/proc/self` and `/dev/fd` name the hook's own process when the hook resolves them, not the shell's
+(`mkdir /proc/self/cwd/../zz` and `rm -rf /proc/self/cwd/x` ask; review of dotfiles#62, round 3), and a `cd` there
+leaves the directory unknown (`cd /proc/self/cwd && rm -rf node_modules` asks). Only the written path counts: a
+symlink elsewhere that leads into `/proc` is not followed there (known gap). A relative target the parser cannot place also prompts
 instead of being denied: as the last word before a closing `)` (`(rm foo)`; `( rm foo )` and `(rm foo; ls)` are
 denied), after `env -u X` or `xargs`, an `rm` or `rmdir` after an `ln` or `cp -s` in the same command (an `mv` there is
 denied), or in a command the parser cannot split (`rm foo 'unterminated`). A command with both a denied and a prompted
@@ -48,9 +52,18 @@ review of #62): `N>file`, `N> file`, `<file`, `>>`, `&>`, `&>>`, `>|`, `<>`, `{f
 where the target is one plain word (letters, digits and `./:@%+,=~-`, attached or after spaces) and a heredoc
 delimiter may also be quoted (`<<'EOF'`). Any other redirect there (an `&` dup such as `>&f`, `N>&$X` or `{fd}>&2`, a
 quoted or escaped operator such as `>\|` or `<<<''`, an empty or quoted target, or a target holding `$( )`, backticks,
-`${ }`, `<( )` or `>( )`) is not read past: the hook does not guess the command word. That segment asks when any later
-word is `rm`, `rmdir`, `mv`, `mkdir`, `trap` or `eval` (by basename, quoted or not), and no variable in the command is
-trusted, since the real command word may be a builtin that sets names.
+`${ }`, `<( )` or `>( )`, or a `<` or `>` glued to the end of an assignment word such as `A=1>$(x)`, `A=(a b)>f` or
+`A=>f`) is not read past:
+the hook does not guess the command word. That segment asks when any later word is `rm`, `rmdir`, `mv`, `mkdir`,
+`trap` or `eval` (by basename, after removing quotes, backslashes and `$`, so `$'rm'` and `r$'m'` count), and no
+variable in the command is trusted, since the real command word may be a builtin that sets names. After a skipped
+redirect the command word is read as in the bare form (`2>/tmp/e $'rm' -rf /workspaces/q` is checked as `rm`;
+review of dotfiles#62, round 2). A redirect target ends at a blank or an operator outside quotes and expansions; a
+`{` or `(` that does not open `$( )`, `$(( ))`, `${ }`, `<( )` or `>( )` is a plain character there, as in bash
+(`echo hi >/tmp/x/{ ; rm -rf /workspaces/q` checks the `rm`). A blank or an operator inside an expansion, backticks or the
+array value of an assignment word stays in that word (`A=$(true; echo 1) rm ...`, `A=${x:-a b} rm ...` and
+`A=(a b) rm ...` are checked as `rm`; review of dotfiles#62, round 3). Known gap (dotfiles#61): a `<` or `>` glued to any other word is not split
+off, so `rm>f -rf /workspaces/q` and `command>f rm -rf /workspaces/q` pass.
 
 Quoted operators (2026-11-30, from the review of dotfiles#42): only an unquoted `;`, `&`, `|` or newline ends a
 command. Inside quotes, or for `;`, `&` and `|` after a backslash, they stay part of an operand (a backslash before
@@ -58,7 +71,7 @@ a newline is a line continuation and is joined before parsing), so `rm -rf /tmp/
 checked as one `rm` with three operands. An empty operand (`""`, `''`) or one made only of those characters is
 denied: no real file has that name, and it was how a crafted command hid the operands after it. The check stops at
 that operand, so the operands after it are not examined; the whole command is denied.
-The parser marks quoted operators and unread redirects with the private-use characters U+E000 to U+E004, so a command that already
+The parser marks quoted operators, unread redirects and blanks inside assignment values with the private-use characters U+E000 to U+E006, so a command that already
 contains one is not parsed: it is denied when it names `rm`, `rmdir` or `mv`, asks when it names only `mkdir`, and
 passes when it names none (`echo <U+E000>`). The name is matched after joining backslash-newline continuations and
 removing quotes, backslashes and a `$` before a quote, so `r\m`, `m''v`, `r\<newline>m` and `$'rm'` count. A mere mention is enough: `git commit -m
@@ -114,16 +127,28 @@ Hidden commands and changed variables (2026-12-03, dotfiles#51):
   backticks stand as a command word in it (after an operator, a keyword, an assignment or a redirect): checks for
   each shape kept missing the next one. So writing a script with a heredoc and running it in the same command
   (`cat > f <<EOF`...`EOF`, `bash f`) asks; write it and run it in two commands to avoid the prompt. A here-string
-  (`<<<`) in such a command asks, since its text is not checked as commands, but only when what receives it may be a
-  shell (review of dotfiles#62): its own segment, the pipeline after it, and the whole compound when it closes one
-  (`done <<< x`, `} <<< x`, `(bash; cat) <<< x`). A here-string inside a group, loop, subshell or substitution
-  asks (`{ cat <<< x; } | bash`, `bash <(cat <<< x)`), and so does one in a command with a backtick. The
-  receivers ask when they name a shell, `.`, `source` or `eval`, when their command word is
-  empty (`exec <<< x`), not literal (`$C`) or after a redirect the hook does not read, or when they write standard
-  output to a file (`cat <<< x > f; bash f`); `grep x <<< "$s"; bash run.sh` passes. A command longer than 4096
-  characters, one that cannot be split, and one that defines a function or holds a `case` ask as before. Known gap:
-  with no shell, `.`, `source` or `eval` named anywhere, a here-string is not checked (`C=bash; $C <<< x` passes),
-  and a value read from one and run later is not followed (`read x <<< y; eval "$x"` passes). A
+  (`<<<`) in such a command asks, since its text is not checked as commands, unless a listed command receives it
+  (review of dotfiles#62, rounds 2 and 3): a filter in the here-string's own segment (`grep`, `wc`, `head`,
+  `tail`, `sort` without `-o` or a long option, `uniq` with options only, `cut`, `tr`, `jq`, `base64`; `sed` is
+  not listed, since its script can run commands or write files), or a top-level
+  `while [IFS=...] read [-r] [NAME...]; do ...; done <<< x` loop whose body runs only those filters, `echo`,
+  `printf` without `-v` and with a literal format, `:`, `true` and `false` (`read -d` is not listed: it would
+  leave the whole text in the name after the loop). Each word of the receiver is literal or a plain `$NAME` or
+  `${NAME}`: any other expansion or a backtick could run or re-read the text, and `sort` and `uniq` take no `$`
+  or glob at all, since the value could become an option. What the receiver prints must stay on the screen: no
+  `>` in its words (a file, `>&3`, `1<>f`) and no pipe or `&` after it; only a dup between fds 1 and 2 (`2>&1`, `1>&2`,
+  `>&2`) and `>`, `>>`, `N>`, `N>>`, `&>` or `&>>` to `/dev/null` are removed first, each as a whole word. The
+  command also asks when it holds a word that runs, wraps, copies or redefines a command (`exec`, `coproc`,
+  `env`, `sudo`, `xargs` and the other wrappers, `setsid`, `tee`, `dd`, `alias`, `hash`, `enable`, `declare`,
+  `typeset`, `local`, `flock`, `chroot`, `unshare`, `nsenter`, `ionice`, `chrt`, `taskset`, `watch`) or names
+  `PATH`, `BASH_CMDS` or `BASH_ALIASES`, a process substitution, a backtick, a function or a `case`, or a
+  here-string inside a group, subshell or substitution. Like every check here, this applies only to a command
+  that holds `rm`, `rmdir`, `mkdir` or `mv` somewhere (`cat <<< x | bash` alone passes). So
+  `grep x <<< "$s"; bash run.sh; rm -rf /tmp/x/y` passes, and the same with `cat <<< x | bash`,
+  `sed 's/a/b/' <<< x; bash f`, `python3 <<< x; bash f` or `read -r c <<< "$s"; bash -c "$c"` asks. A command
+  longer than 4096 characters and one that cannot be split ask as before. Known gap: with no shell, `.`,
+  `source` or `eval` named anywhere, a here-string is not checked (`C=bash; $C <<< x`, `sed e <<< x` and
+  `read -r c <<< "$s"; $c` pass). A
   fed body whose own line names a
   shell (`bash <<EOF`) is checked in place with the rest of the command; the command is checked again with every
   body dropped, so quotes in a body cannot pair with quotes outside it; and each fed body is checked on its own. A
@@ -192,7 +217,15 @@ Hidden commands and changed variables (2026-12-03, dotfiles#51):
     `${!x}`. For `mkdir` such a value is unknown: the target is judged by the literal part before it, so
     `D=../../etc; export D; mkdir -p /tmp/x/$D` passes although the value may hold `..`, and
     `mkdir -p /etc/x/$D` asks (owner, review of dotfiles#62). A `mkdir` value the hook resolves is judged in
-    full (`D=../../etc; mkdir -p /tmp/x/$D` asks).
+    full (`D=../../etc; mkdir -p /tmp/x/$D` asks). A brace list is judged per word it expands to
+    (`mkdir {/etc/a,/tmp/x/a}` and `mkdir -p /tmp/x/{a,../../../etc}` ask), also when an alternative holds a
+    `$` (`mkdir {/etc/a,$HOME}` asks: bash expands braces first). A target that expands to more than 64 words
+    asks, and so does a list the hook cannot split, such as one holding a nested brace or a backtick
+    (`mkdir {/etc/zz,{1..2}}`; review of dotfiles#62, rounds 2 and 3).
+  - Accepted and owner-visible (review of dotfiles#62, round 2): a `mkdir` target the hook cannot resolve passes
+    when its literal part does not land outside, so `mkdir $HOME/zz`, an exported name
+    (`export D=/home/vscode/zz; mkdir -p $D`) and a literal `..` after an expansion
+    (`mkdir /tmp/x/$x/../../../home/vscode/zz`) pass. Creating a directory cannot destroy data.
   - An untrusted name in a relative target asks where a literal one would deny
     (`D=0; : $[D=5]; rm -rf "$D"/y`): its value is unknown, so it may be absolute.
   - This errs towards asking, e.g. `d=...; for w in a b c d` asks for a later `$d`.

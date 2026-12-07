@@ -72,8 +72,16 @@ def deny_relative(target: str) -> Deny:
     return Deny(f"use an absolute path for '{target}' (relative targets are denied)")
 
 
+# Reason (review of dotfiles#62, round 3): /proc/self, /proc/thread-self and /dev/fd name the hook's own process when
+# the hook resolves them, not the shell's: realpath reads `/proc/self/cwd/../zz` against the hook's directory.
+OWN_PROCESS = re.compile(r"/*(?:proc|dev)(?:/|$)")
+
+
 def inside_roots(path: str, roots: tuple[str, ...] = ROOTS) -> bool:
-    """True only for paths strictly below a root, so a root itself is never touched without a prompt."""
+    """True only for paths strictly below a root, so a root itself is never touched without a prompt. A path under
+    /proc or /dev is never inside (OWN_PROCESS)."""
+    if os.path.isabs(path) and OWN_PROCESS.match(os.path.normpath(path)):
+        return False
     real = os.path.realpath(path)
     return any(real.startswith(root + "/") for root in roots)
 
@@ -413,7 +421,10 @@ def strip_comments(command: str) -> tuple[str, bool]:
 # characters inside quotes or after a backslash are swapped for private-use stand-ins before lexing and swapped
 # back afterwards, so only an unquoted operator can end a segment.
 PROTECT = {c: chr(0xE000 + i) for i, c in enumerate(";&|\n")}
-RESTORE = {v: k for k, v in PROTECT.items()}
+# Blanks inside an expansion or array value of an assignment word (`A=$(echo 1) rm`, `A=(a b) rm`), which bash keeps
+# in that word.
+BLANKS = {" ": chr(0xE005), "\t": chr(0xE006)}
+RESTORE = {v: k for k, v in (PROTECT | BLANKS).items()}
 # Marks a redirect word that is not plain; segments() drops it and returns the word as an UnreadRedirect.
 MARK = chr(0xE004)
 RESERVED = {*RESTORE, MARK}
@@ -441,10 +452,65 @@ def unread_redirect(command: str, i: int) -> int:
     return -1
 
 
+def opens(text: str, j: int) -> bool:
+    """Whether the ( or { at j opens an expansion that bash keeps in the word it is in: `$(`, `$((`, `${`, `<(`, `>(`.
+
+    Reason (review of dotfiles#62, round 3): a bare `{` or `(` is a plain character there, so counting it as nesting
+    kept the operators after it inside the word (`echo hi >/tmp/x/{ ; rm -rf ...`)."""
+    if text[j] == "{":
+        return text[j - 1:j] == "$"
+    return text[j] == "(" and (text[j - 1:j] in ("$", "<", ">") or text[max(j - 2, 0):j] == "$(")
+
+
+def redirect_end(command: str, i: int) -> int:
+    """For an unread redirect whose first < or > is at i: the index just past its target word, which ends at a blank,
+    an operator or a `)` outside quotes, backticks and expansions (see opens)."""
+    n = len(command)
+    j = i
+    while j < n and command[j] in "<>&|":
+        j += 1
+    while j < n and command[j] in " \t":
+        j += 1
+    depth, quote = 0, ""
+    while j < n:
+        ch = command[j]
+        if ch == "\\" and quote != "'":
+            j += 2
+            continue
+        if quote:
+            quote = "" if ch == quote else quote
+        elif ch in "'\"`":
+            quote = ch
+        elif ch in "({" and opens(command, j):
+            depth += 1
+        elif ch in ")}" and depth:
+            depth -= 1
+        elif ch == ")" or not depth and ch in " \t\r;&|\n":
+            break
+        j += 1
+    return j
+
+
+# A word that starts like an assignment (`A=`, `a[1]+=`): a < or > later in it, outside an expansion or the ( ) of an
+# array value, is a redirect.
+ASSIGN_START = re.compile(r"[A-Za-z_]\w*(?:\[[^]\s;&|<>]*\])?\+?=")
+
+
 def protect_operators(command: str) -> str:
     """Swap ;&| and newline inside quotes or after a backslash for stand-ins (same quote rules as strip_comments),
-    keep `>|`, `>&` and `<&` in one word, and mark a redirect word that is not plain (see unread_redirect)."""
+    keep `>|`, `>&` and `<&` in one word, and mark a redirect word that is not plain (see unread_redirect).
+
+    Reason (#62 review round 2, B1): bash does not end a command at an operator inside a redirect target
+    (`>$(true; echo f) rm`), so the target of a marked redirect is kept in one segment; and a < or > glued to an
+    assignment (`A=1>$(f) rm`, `A=(a b)>f rm`) is a redirect too, which is marked, whatever its target.
+    Reason (review of #62, round 3): a blank or an operator inside an expansion or array value of an assignment word
+    stays in that word (`A=$(true; echo 1) rm`, `A=(a b c) rm`, ``A=`echo a b` rm``), so the command word after it
+    is seen."""
     out, quote, i, n, mark = [], "", 0, len(command), -1
+    # held: the end of a marked redirect's target; assigned: where the value of an assignment word starts (n when the
+    # current word is no assignment); depth: unclosed expansions (see opens) and array values, in which a blank does
+    # not start a word
+    held, assigned, depth = 0, n, 0
     while i < n:
         ch = command[i]
         if ch == "\\" and quote != "'" and i + 1 < n:
@@ -456,19 +522,44 @@ def protect_operators(command: str) -> str:
                 quote = ""
                 out.append(ch)
             else:
-                out.append(PROTECT.get(ch, ch))
+                out.append(PROTECT.get(ch, BLANKS.get(ch, ch) if quote == "`" else ch))
         else:
-            if ch in "'\"":
+            if i >= held and not depth and (not out or out[-1] in " \t\r\n(;&|"):
+                assigned = m.end() if (m := ASSIGN_START.match(command, i)) else n
+                if mark < i:
+                    mark = unread_redirect(command, i)
+            if ch in "'\"" or ch == "`" and i >= assigned and not depth:
                 quote = ch
-            elif mark < i and (not out or out[-1] in " \t\r\n(;&|"):
-                mark = unread_redirect(command, i)
+            elif i >= held and ch in "<>" and not depth and i >= assigned:
+                mark = i
+            depth = max(depth + nest_change(command, i, assigned), 0)
             if i == mark:
                 out.append(MARK)
-            # Reason (dotfiles#61 P1, #62 review B1): `>|` is the clobbering redirect, not a pipe, and `>&f` or `<&3`
-            # is one redirect, not a background operator.
-            out.append(PROTECT[ch] if ch in "|&" and out and out[-1] in ("<", ">") else ch)
+                held = redirect_end(command, i)
+            out.append(unquoted_char(ch, out, i < held, bool(depth) and i >= assigned))
         i += 1
     return "".join(out)
+
+
+def nest_change(command: str, i: int, assigned: int) -> int:
+    """+1 when command[i] opens an expansion (see opens) or the ( ) of an array value starting at assigned, -1 when it
+    is a `)` or `}` (the caller keeps the count at 0 or above), else 0."""
+    ch = command[i]
+    if ch in "({" and (opens(command, i) or ch == "(" and i == assigned):
+        return 1
+    return -1 if ch in ")}" else 0
+
+
+def unquoted_char(ch: str, out: list[str], held: bool, in_value: bool) -> str:
+    """What protect_operators writes for an unquoted ch: a stand-in for an operator inside a marked redirect target
+    (held) or inside an expansion or array value of an assignment word (in_value), and for a blank in the latter."""
+    if (held or in_value) and ch in PROTECT:
+        return PROTECT[ch]
+    if in_value and ch in BLANKS:
+        return BLANKS[ch]
+    # Reason (dotfiles#61 P1, #62 review B1): `>|` is the clobbering redirect, not a pipe, and `>&f` or `<&3` is one
+    # redirect, not a background operator.
+    return PROTECT[ch] if ch in "|&" and out and out[-1] in ("<", ">") else ch
 
 
 def segments(command: str) -> tuple[list[list[str]], list[str]] | None:
@@ -892,7 +983,11 @@ def track_cd(words: list[str], cwd: str | None) -> str | None:
         return None
     if len(words) > 2 or UNSAFE.search(dest) or cwd is None and not os.path.isabs(dest):
         return None
-    dest = os.path.realpath(os.path.join(cwd or "/", dest))
+    dest = os.path.join(cwd or "/", dest)
+    # Reason (review of dotfiles#62, round 3): realpath reads /proc/self as the hook's own process (OWN_PROCESS).
+    if OWN_PROCESS.match(os.path.normpath(dest)):
+        return None
+    dest = os.path.realpath(dest)
     # Reason: "cd /missing; rm x" would run rm in the old directory; only trust a cd that will succeed.
     return dest if os.path.isdir(dest) else None
 
@@ -968,10 +1063,42 @@ def check_mkdir(target: str) -> str | None:
             return f"mkdir target '{shown}' climbs above the working directory with '..'"
         return None
     # Reason: "mkdir -p /home/vscode/wt" (the root itself) is harmless; only rm/rmdir must stay strictly below.
-    if inside_roots(literal, CREATE_ROOTS) or os.path.realpath(literal) in CREATE_ROOTS:
+    if inside_roots(literal, CREATE_ROOTS) or (os.path.realpath(literal) in CREATE_ROOTS
+                                              and not OWN_PROCESS.match(os.path.normpath(literal))):
         return None
     where = "is" if cut is None else "has a literal part"
     return f"mkdir target '{shown}' {where} outside {', '.join(CREATE_ROOTS)}"
+
+
+# A brace list (`{a,b}`, also `{a,$x}`), innermost first; `${a,b}` is a parameter expansion. A `{` with a comma after
+# it that BRACE_LIST could not split (a `${x}` or `{1..2}` in an alternative) is a list left whole.
+BRACE_LIST = re.compile(r"(?<!\$)\{([^{}]*,[^{}]*)\}")
+OPEN_BRACE = re.compile(r"(?<!\$)\{")
+BRACE_MAX = 64
+
+
+def check_mkdir_braces(target: str) -> str | None:
+    """check_mkdir, and also for each word a brace list in target expands to (review of dotfiles#62, round 2): the
+    literal part before a `{` hides an absolute alternative (`mkdir {/etc/a,/tmp/x}`). More than BRACE_MAX words, or a
+    list that cannot be split, ask (round 3: bash expands braces before the `$` in an alternative)."""
+    if reason := check_mkdir(target):
+        return reason
+    words, done = [target], 0
+    while words:
+        word = words.pop()
+        if not (m := BRACE_LIST.search(word)):
+            if (brace := OPEN_BRACE.search(word)) and "," in word[brace.end():]:
+                return f"mkdir target '{target}' has a brace list that is not judged per word"
+            if reason := check_mkdir(word):
+                return reason
+            done += 1
+            continue
+        alternatives = m.group(1).split(",")
+        # Reason: each word on the stack expands to one word or more, so this is a lower bound of the words to come.
+        if done + len(words) + len(alternatives) > BRACE_MAX:
+            return f"mkdir target '{target}' expands to more than {BRACE_MAX} words"
+        words += [word[:m.start()] + alt + word[m.end():] for alt in alternatives]
+    return None
 
 
 def check_cache(cmd: str, target: str, cwd: str | None) -> str | None:
@@ -1030,7 +1157,7 @@ def check_plain(cmd: str, target: str) -> str | None:
 def check_target(cmd: str, target: str, cwd: str | None) -> str | None:
     """Route one target to the rule for its kind."""
     if cmd == "mkdir":
-        return check_mkdir(target)
+        return check_mkdir_braces(target)
     if FORGOTTEN in target:
         return f"{cmd} target uses a variable whose value this command may change before it runs"
     cache = cmd in ("rm", "rmdir") and os.path.basename(target.rstrip("/")) in CACHE_NAMES
@@ -1049,7 +1176,8 @@ def outside_target(words: list[str], env: dict[str, str] | None = None, cwd: str
     """Return a reason when this rm/rmdir/mkdir/mv touches something outside ROOTS, else None."""
     cmd, operands, via_xargs, saw_wrapper = command_word(words)
     if cmd == UNREAD_COMMAND:
-        if names_command(operands, UNREAD_ASKS):
+        # Reason (#62 review round 2, B1): `$'rm'` and `r$'m'` reach here as `$rm` and `r$m`, as in the bare form.
+        if names_command([word.replace("$", "") for word in operands], UNREAD_ASKS):
             return "a redirect before the command word is not read as bash reads it, and a guarded command follows"
         return None
     if cmd not in COMMANDS:
@@ -1248,56 +1376,123 @@ def nesting(words: list[str]) -> tuple[int, bool]:
         depth += step
         lead = bare in OPEN_WORDS or bare in KEYWORDS or bare == "time"
     return depth, closes
-# A redirect of standard output to a file.
-STDOUT_REDIRECT = re.compile(r"(?:1?>[>|]?|&>>?)(?![&(])")
+
+
+# Reason (review of dotfiles#62, round 2): a here-string passes only where an allowlisted command receives it. A
+# filter only prints what it reads; a `while read` loop body may also echo or printf. Each is named by its literal
+# command word, which nothing in the command may redefine (HERE_STRING_BLOCKERS, REDEFINES). Reason (round 3): sed is
+# not listed, since its script can run a command or write a file and may come from an expansion.
+FILTERS = {"grep", "wc", "head", "tail", "sort", "uniq", "cut", "tr", "jq", "base64"}
+LOOP_COMMANDS = FILTERS | {"echo", "printf", ":", "true", "false"}
+# Commands that run, rename or copy what they are given, or redefine a command name or a name (`declare -n`): any of
+# them in the command asks.
+HERE_STRING_BLOCKERS = WRAPPERS | {"setsid", "tee", "dd", "alias", "hash", "enable", "flock", "chroot", "unshare",
+                                   "nsenter", "ionice", "chrt", "taskset", "watch", "declare", "typeset", "local"}
+# Names through which bash finds a command: PATH, and the hash table and aliases as arrays.
+REDEFINES = re.compile(r"(?<!\w)(?:PATH|BASH_CMDS|BASH_ALIASES)(?!\w)")
+# Redirects that leave standard output on the screen or drop it: removed before the receiver is checked.
+KEPT_OUTPUT = re.compile(r"(?<![\w/&|>}])(?:[12]?>&[12]|&>>?\s*/dev/null|\d*>>?\s*/dev/null)(?=[\s;&|)]|$)")
+# A reference to a name's value, which a filter, echo or printf prints as data: `$l`, `${l}`.
+PLAIN_REF = re.compile(r"\$(?:\w+|\{\w+\})")
 
 
 def here_string_fed(outside: str) -> bool:
-    """Whether what receives a here-string may be a shell, which runs it as commands; outside is the command with every
-    heredoc body dropped, in which a shell, `.`, `source` or `eval` is named somewhere (fed_to_shell).
+    """Whether a here-string may reach something that runs it as commands; outside is the command with every heredoc
+    body dropped, in which a shell, `.`, `source` or `eval` is named somewhere (fed_to_shell).
 
     Reason (owner, review of dotfiles#62 item 6): a shell named anywhere made every here-string ask, also one that
-    only feeds `grep` (`grep x <<< "$s"; bash run.sh`). The receiver is the segment holding the here-string, the
-    pipeline after it, and every earlier segment when it closes a compound (`done <<< x`, `(bash; cat) <<< x`).
-    Reason (review of dotfiles#62, round 2): inside a group, loop, subshell or substitution the output leaves by a way
-    the segments do not show (`{ cat <<< x; } | bash`, `bash <(cat <<< x)`), so a nested here-string asks. A command
-    past SCAN_MAX, one that cannot be split, one with a backtick and one with a function or a case ask too.
+    only feeds `grep` (`grep x <<< "$s"; bash run.sh`). Reason (review of dotfiles#62, round 2): following the
+    receiver's output (pipelines, compounds, files) kept missing shapes, so the receiver is now an allowlist (see
+    safe_receiver), and anything that redefines or wraps a command, or a process substitution, asks. A command past
+    SCAN_MAX, one that cannot be split, one with a backtick and one with a function or a case ask too.
     """
     if "<<<" not in outside:
         return False
     if len(unquote_joined(outside)) > SCAN_MAX:
         return True
-    text = FD_REDIRECT.sub(" ", strip_comments(outside)[0])
-    if "`" in text or any(c in RESERVED for c in text) or (split := segments(text)) is None:
+    text = KEPT_OUTPUT.sub(" ", strip_comments(outside)[0])
+    if "`" in text or re.search(r"[<>]\(", text) or any(c in RESERVED for c in text):
+        return True
+    if (split := segments(text)) is None:
         return True
     parsed, ops = split
-    if any(deferral(words) for words in parsed):
+    if any(deferral(words) or any(blocks_here_string(word) for word in words) for words in parsed):
         return True
-    depth = 0
+    depth, opened = 0, []  # opened: the segment of each compound still open, innermost last
     for k, words in enumerate(parsed):
         at = next((i for i, word in enumerate(words) if "<<<" in word), None)
-        if at is not None:
-            step, closes = nesting([*words[:at], words[at].split("<<<")[0]])
-            if depth + step:
-                return True
-            unit = list(range(k + 1)) if closes else [k]
-            while operator_kind(ops[unit[-1]]) == "pipe" and unit[-1] + 1 < len(parsed):
-                unit.append(unit[-1] + 1)
-            if any(may_run_input(parsed[i]) for i in unit):
-                return True
-        depth += nesting(words)[0]
+        if at is not None and not safe_receiver(parsed, ops, k, at, depth, opened):
+            return True
+        step = nesting(words)[0]
+        opened = opened[:max(len(opened) + step, 0)] + [k] * step
+        depth += step
     return False
 
 
-def may_run_input(words: list[str]) -> bool:
-    """Whether a segment that receives a here-string may run it: it names a shell, `.`, `source` or `eval`, its
-    command word is empty (`exec <<< x`), not literal (`$C`) or after an unread redirect, or it writes standard
-    output to a file a later command may run (`cat <<< x > f; bash f`)."""
-    joined = " ".join(words)
-    cmd = command_word(words)[0]
-    return bool(names_shell(joined) or SOURCE_WORD.search(joined) or SUDO_SHELL.search(joined)
-                or cmd in ("", UNREAD_COMMAND) or UNSAFE.search(cmd)
-                or any(STDOUT_REDIRECT.match(word) and not NULL_REDIRECT.match(word) for word in words))
+def blocks_here_string(word: str) -> bool:
+    """A word that wraps, redefines or copies a command (HERE_STRING_BLOCKERS), or names PATH, BASH_CMDS or
+    BASH_ALIASES."""
+    word = word.lstrip("({").replace("$", "")
+    return os.path.basename(word) in HERE_STRING_BLOCKERS or bool(REDEFINES.search(word))
+
+
+def safe_receiver(parsed: list[list[str]], ops: list[str], k: int, at: int, depth: int, opened: list[int]) -> bool:
+    """Whether the here-string in segment k, word at, is received by a listed filter (`grep x <<< "$s"`) or closes a
+    top-level `while read NAME; do ...; done` loop whose body runs only LOOP_COMMANDS, and whether what the receiver
+    prints stays on the screen: no `>` in any of its words (a file, `>&3`, `1<>f`) and no pipe or `&` after it."""
+    words = parsed[k]
+    step, closes = nesting([*words[:at], words[at].split("<<<")[0]])
+    if depth + step:
+        return False
+    if closes:
+        if not (words[0] == "done" and depth == len(opened) == 1 and read_loop(parsed[opened[0]:k])):
+            return False
+        unit = range(opened[0], k + 1)
+    elif not filter_only(words[:at] + words[at + 1 + words[at].endswith("<<<"):], FILTERS):
+        return False
+    else:
+        unit = range(k, k + 1)
+    return not any(">" in word for i in unit for word in parsed[i]) and all(
+        operator_kind(ops[i]) in ("sep", "andor") for i in unit)
+
+
+def read_loop(segs: list[list[str]]) -> bool:
+    """Whether segs are `while [IFS=...] read [-r] [NAME...]` and a `do` body of LOOP_COMMANDS that names no shell.
+    Reason: `read -d ''` would leave the whole here-string in NAME after the loop, so only -r is taken."""
+    head, body = segs[0], segs[1:]
+    rest = head[1:] if head[0] == "while" else []
+    rest = rest[1:] if rest and rest[0].startswith("IFS=") else rest
+    if not rest or rest[0] != "read" or not all(w == "-r" or w.isidentifier() for w in rest[1:]):
+        return False
+    if not body or body[0][0] != "do" or names_shell(" ".join(w for ws in body for w in ws)):
+        return False
+    return all(filter_only(ws[1:] if ws[0] == "do" else ws, LOOP_COMMANDS) for ws in body if ws != ["do"])
+
+
+def filter_only(words: list[str], allowed: set[str]) -> bool:
+    """Whether words are one allowed command whose arguments cannot run text, write a file or set a name: each one
+    literal or a plain `$NAME` or `${NAME}`; sort and uniq with literal arguments only (no `$` or glob), sort without
+    -o or a long option, uniq without an output file; printf with a literal format and without -v.
+
+    Reason (review of dotfiles#62, round 3): `$( )`, a backtick, `$'..'`, a `${ }` operator and arithmetic run or
+    re-read a value (`echo "${l@P}"`, `echo "$((l))"`), and an expansion or a glob can turn into an option."""
+    if not words or words[0] not in allowed:
+        return False
+    args = words[1:]
+    if any("`" in w or "$" in PLAIN_REF.sub("", w) for w in args):
+        return False
+    options = [w for w in args if w.startswith("-")]
+    if words[0] in ("sort", "uniq") and any("$" in w or GLOB_ONLY.search(w) for w in args):
+        return False
+    if words[0] == "sort":
+        return not any(w.startswith("--") or "o" in w for w in options)
+    if words[0] == "uniq":
+        return len(options) == len(args)
+    if words[0] == "printf":
+        return not any("v" in w for w in options) and not (args and "$" in args[0])
+    return True
+
+
 # A quote after a backslash, or after the end of a `$NAME`, `${ }`, `$( )` or backtick expansion.
 QUOTE_AFTER_EXPANSION = re.compile(r"(?:\\|\$\w+|[})`])['\"]")
 
@@ -1358,7 +1553,7 @@ def walk(command: str, cwd: str | None, depth: int, fed: bool, linked: bool = Fa
     if any(c in RESERVED for c in command):
         # Reason: a stand-in already in the input cannot be told from a protected operator, so the command is not
         # split at all: a guarded name anywhere in it denies (rm, rmdir, mv) or asks (mkdir).
-        reason = "command contains a reserved character (U+E000 to U+E004); remove it"
+        reason = "command contains a reserved character (U+E000 to U+E006); remove it"
         return [Deny(reason) if re.search(r"\b(rm|rmdir|mv)\b", unquote(command) + "\n" + dequote(command))
                 else reason]
     if (split := segments(command)) is None:

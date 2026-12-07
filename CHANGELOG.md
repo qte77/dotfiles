@@ -173,6 +173,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     now checked, also for `trap` and `eval` after such a redirect. Only plain forms are skipped this way (review of
     #62): after any other redirect, such as `>&f`, `N>&$X`, `>\|`, `<<<''` or a target holding `$( )`, the hook does
     not guess the command word and asks when a later word is `rm`, `rmdir`, `mv`, `mkdir`, `trap` or `eval`.
+    Round 2 of that review: only a target that is one plain literal word is skipped, a redirect inside an
+    assignment word (`A=1>$(x) rm ...`) is not, a later word is matched with `$` removed (`$'rm'`), and after a
+    skipped redirect the command word is read as in the bare form. Round 3: a bare `{` or `(` in a redirect
+    target no longer counts as nesting, so `echo hi >/tmp/x/{ ; rm -rf /workspaces/q` checks the `rm`; a blank or
+    operator inside an expansion, backticks or the array value of an assignment word stays in that word
+    (`A=(a b)>f rm ...`, `A=$(true; echo 1) rm ...`, ``A=`echo a b` rm ...``); the stand-ins for those blanks widen the reserved range to U+E006.
   - A long run of redirects before the command word is read in linear time (40,000 repeats of "> e" in under 6
     seconds).
   - The `${ }` scans in `expand` and the `${!x:=}` check are linear; a long run of unclosed `${` took 23 to 92
@@ -180,17 +186,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `UID`, `EUID`, `PPID`, `BASHOPTS`, `SHELLOPTS` and `BASH_VERSINFO` (read-only, so bash refuses the
     assignment), `GROUPS` (bash ignores it) and `COPROC_PID` (bash sets it when a coproc starts) are never trusted.
   - `rm-guard.md` now lists the known gaps from #61 that this change leaves open, with pass rows that mark them.
-  - A here-string asks only when what receives it may be a shell (review of #62): its own segment, the pipeline
-    after it, or the compound it closes names a shell, `.`, `source` or `eval`, has a command word that is empty,
-    not literal or after an unread redirect, or writes standard output to a file. A here-string inside a group,
-    loop, subshell or substitution still asks. Before, any shell named in the command made it ask
-    (`grep x <<< "$s"; bash run.sh` now passes).
+  - In a command that names a shell, a here-string passes only when a listed command receives it (review of #62,
+    round 2): a filter (`grep`, `sed` without `e`/`w`/`-i`, `wc`, `head`, `tail`, `sort` without `-o`, `uniq`
+    without an output file, `cut`, `tr`, `jq`, `base64`) or a top-level `while read [-r] NAME; do ...; done` loop
+    of those plus `echo`, `printf` and `:`, with no `>`, pipe or `&` after it, and no wrapper, `tee`, `dd`,
+    `alias`, `hash`, `PATH` write or process substitution in the command. Before, any shell named in the command
+    made it ask (`grep x <<< "$s"; bash run.sh` now passes; `read -r c <<< "$s"; bash -c "$c"` asks). Round 3:
+    `sed` is no longer listed; each receiver word is literal or a plain `$NAME` (`sort` and `uniq` take no `$` or
+    glob), `printf` needs a literal format, `declare`, `typeset`, `local`, `BASH_CMDS` and `BASH_ALIASES` make it
+    ask, and only whole `/dev/null` and 1-to-2 dup redirects are dropped (`>/dev/null.sh` is a file).
   - `mkdir` asks only when its target is known to land outside the scratch roots and `/workspaces` (owner request,
     review of #62). A resolved target is judged after normalising `..` (`mkdir -p /tmp/x/../y` passes,
     `/tmp/../etc/x` asks). A target with an expansion the hook cannot resolve (`$(dirname "$f")`, a loop variable,
     an untracked or forgotten name, `${ }`, a glob) is judged by the literal part before it: an absolute one outside
     asks (`mkdir /etc/$x`), anything else passes, although the expansion may hold `..`. A relative literal part that
     climbs with `..` still asks, and a leading `~` is read as the home directory (`~/wt/x` passes, `~/x` asks).
+    A brace list is judged per word it expands to (`mkdir {/etc/a,/tmp/x/a}` asks), more than 64 words ask.
+    Round 3: an alternative may hold a `$` (`mkdir {/etc/a,$HOME}` asks), a list the hook cannot split (a nested
+    brace, a backtick) asks, and the limit counts the final words (six `{a,b}` pass, seven ask).
+  - A target under `/proc` or `/dev` is never inside a root (review of #62, round 3): realpath read
+    `/proc/self/cwd` as the hook's own directory, so `rm -rf /proc/self/cwd/x` passed when the hook ran inside a
+    scratch root. A `cd` into `/proc` or `/dev` leaves the directory unknown.
 - `.claude/hooks/rm-guard.py` (#57, items 3, 4, 6 to 9 and 11): writes to a tracked variable that the segment walk
   did not see. Each case below has a test row in `rm-guard-test.sh`, and each ask row was run in bash:
   - A `trap` for any condition but `EXIT` (it may run between segments), `${!x:=}`, and `eval` spelled `$'eval'` or
