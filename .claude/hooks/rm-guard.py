@@ -462,15 +462,19 @@ def opens(text: str, j: int) -> bool:
     return text[j] == "(" and (text[j - 1:j] in ("$", "<", ">") or text[max(j - 2, 0):j] == "$(")
 
 
+TARGET_START = re.compile(r"[<>&|]*[ \t]*")
+
+
+def target_start(command: str, i: int) -> int:
+    """For a redirect operator starting at i: the index of its target word, past the operator run and blanks."""
+    return TARGET_START.match(command, i).end()
+
+
 def redirect_end(command: str, i: int) -> int:
     """For an unread redirect whose first < or > is at i: the index just past its target word, which ends at a blank,
     an operator or a `)` outside quotes, backticks and expansions (see opens)."""
     n = len(command)
-    j = i
-    while j < n and command[j] in "<>&|":
-        j += 1
-    while j < n and command[j] in " \t":
-        j += 1
+    j = target_start(command, i)
     depth, quote = 0, ""
     while j < n:
         ch = command[j]
@@ -518,17 +522,14 @@ def protect_operators(command: str) -> str:
             i += 2
             continue
         if quote:
-            if ch == quote:
-                quote = ""
-                out.append(ch)
-            else:
-                out.append(PROTECT.get(ch, BLANKS.get(ch, ch) if quote == "`" else ch))
+            out.append(quoted_char(ch, quote))
+            quote = "" if ch == quote else quote
         else:
-            if i >= held and not depth and (not out or out[-1] in " \t\r\n(;&|"):
+            if i >= held and not depth and after_word_break(out):
                 assigned = m.end() if (m := ASSIGN_START.match(command, i)) else n
                 if mark < i:
                     mark = unread_redirect(command, i)
-            if ch in "'\"" or ch == "`" and i >= assigned and not depth:
+            if starts_quote(ch, i >= assigned and not depth):
                 quote = ch
             elif i >= held and ch in "<>" and not depth and i >= assigned:
                 mark = i
@@ -539,6 +540,27 @@ def protect_operators(command: str) -> str:
             out.append(unquoted_char(ch, out, i < held, bool(depth) and i >= assigned))
         i += 1
     return "".join(out)
+
+
+def after_word_break(out: list[str]) -> bool:
+    """Whether the next character protect_operators reads starts a word: nothing written yet, or a blank, an
+    operator or a `(` written last."""
+    return not out or out[-1] in " \t\r\n(;&|"
+
+
+def quoted_char(ch: str, quote: str) -> str:
+    """What protect_operators writes for ch inside quote: an operator becomes a stand-in, and inside backticks a blank
+    too (such backticks are in an assignment value, see starts_quote); the closing quote stays."""
+    if ch == quote:
+        return ch
+    return PROTECT.get(ch, BLANKS.get(ch, ch) if quote == "`" else ch)
+
+
+def starts_quote(ch: str, value_top: bool) -> bool:
+    """Whether an unquoted ch opens a quote for protect_operators: ' and " always; a backtick only at the top level of
+    an assignment word's value (``A=`echo a b` rm``), so its blanks and operators stay in that word. Elsewhere a
+    backtick stays a plain character, as before."""
+    return ch in "'\"" or ch == "`" and value_top
 
 
 def nest_change(command: str, i: int, assigned: int) -> int:
