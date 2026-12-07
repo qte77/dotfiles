@@ -226,3 +226,101 @@ def test_tier_3_dry_run_says_pnpm_node_modules_free_space_only_after_prune(tmp_p
     assert nm.exists()
     assert "1 pnpm-linked node_modules" in r.stdout
     assert not log.exists()
+
+
+def test_tier_4_keeps_uv_python_while_a_local_bin_link_uses_it(tmp_path):
+    interp = uv_python(tmp_path)
+    bindir = tmp_path / "home/.local/bin"
+    bindir.mkdir(parents=True)
+    (bindir / "python3.12").symlink_to(interp)
+    r = run(tmp_path, "--dry-run", "--no-sizes", "4")
+    assert r.returncode == 0, r.stderr
+    assert f"keep    {tmp_path / 'home/.local/share/uv/python'}" in r.stdout
+
+
+def test_tier_4_keeps_uv_python_while_an_agent_worktree_venv_uses_it(tmp_path):
+    # Repos sit up to 3 levels under WORKSPACES, like find_git_repos scans them.
+    interp = uv_python(tmp_path)
+    wt_venv = venv(tmp_path, "org/team/repo/.claude/worktrees/agent-1", interp, OLD)
+    r = run(tmp_path, "--dry-run", "--no-sizes", "4")
+    assert r.returncode == 0, r.stderr
+    uvpy = tmp_path / "home/.local/share/uv/python"
+    assert f"keep    {uvpy}" in r.stdout
+    assert str(wt_venv.parent) in r.stdout.split(f"keep    {uvpy}")[1].splitlines()[0]
+
+
+def test_tier_4_keeps_uv_python_while_a_process_runs_from_it(tmp_path):
+    interp = uv_python(tmp_path)
+    interp.write_bytes(pathlib.Path("/bin/sleep").read_bytes())
+    interp.chmod(0o755)
+    proc = subprocess.Popen([str(interp), "30"])
+    try:
+        r = run(tmp_path, "--dry-run", "--no-sizes", "4")
+    finally:
+        proc.kill()
+        proc.wait()
+    assert r.returncode == 0, r.stderr
+    assert f"running pid {proc.pid}" in r.stdout
+
+
+def pnpm_node_modules(root):
+    nm = root / "node_modules"
+    (nm / ".pnpm").mkdir(parents=True)
+    os.utime(nm, (OLD, OLD))
+    return nm
+
+
+def test_tier_3_does_not_prune_while_pnpm_runs(tmp_path):
+    bindir, log = stub_tools(tmp_path)
+    nm = pnpm_node_modules(tmp_path / "ws/app")
+    busy = tmp_path / "busy/pnpm"
+    busy.parent.mkdir()
+    busy.write_text("sleep 30\n")
+    proc = subprocess.Popen(["sh", str(busy)])
+    try:
+        r = run(tmp_path, "--no-sizes", "3", path=bindir)
+    finally:
+        proc.kill()
+        proc.wait()
+    assert r.returncode == 0, r.stderr
+    assert not nm.exists()
+    assert "(pnpm running)" in r.stdout[r.stdout.index("Tier 3"):]
+    assert "pnpm store prune" not in (log.read_text() if log.exists() else "")
+
+
+def test_tier_3_with_defer_asks_to_prune_once_deletes_finish(tmp_path):
+    bindir, log = stub_tools(tmp_path)
+    pnpm_node_modules(tmp_path / "ws/app")
+    r = run(tmp_path, "--defer", "--no-sizes", "3", path=bindir)
+    assert r.returncode == 0, r.stderr
+    assert "run pnpm store prune once they finish" in r.stdout
+
+
+def git(*args, cwd):
+    subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+         "-c", "commit.gpgsign=false", *args],
+        cwd=cwd, check=True, capture_output=True,
+    )
+
+
+def test_tier_3_prunes_the_pnpm_store_after_removing_an_agent_worktree(tmp_path):
+    bindir, log = stub_tools(tmp_path)
+    repo = tmp_path / "ws/repo"
+    repo.mkdir(parents=True)
+    git("init", "-q", "-b", "main", cwd=repo)
+    (repo / ".gitignore").write_text("node_modules/\n.claude/\n")
+    git("add", ".gitignore", cwd=repo)
+    git("commit", "-q", "-m", "init", cwd=repo)
+    wt = repo / ".claude/worktrees/agent-1"
+    git("worktree", "add", "-q", "-b", "agent-1", str(wt), cwd=repo)
+    pnpm_node_modules(wt)
+    index = repo / ".git/worktrees/agent-1/index"
+    os.utime(index, (OLD, OLD))
+    r = run(tmp_path, "--no-sizes", "3", path=bindir)
+    assert r.returncode == 0, r.stderr
+    assert not wt.exists()
+    out = r.stdout
+    assert "1 pnpm-linked node_modules" in out
+    # The prune comes after the worktree purge that freed the packages.
+    assert out.rindex("pnpm store prune") > out.index("Tier 3: leftover agent worktrees")

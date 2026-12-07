@@ -622,8 +622,8 @@ scan_artifacts() {
 }
 
 # $1 = venv | other: purge the scanned artifacts of that kind.
-# Records the venvs it keeps in KEPT_VENVS and counts pnpm-linked node_modules
-# it removes in PNPM_REMOVED.
+# Records the venvs it keeps in KEPT_VENVS. PNPM_REMOVED counts the
+# pnpm-linked node_modules that Tier 3 removes, here and with agent worktrees.
 KEPT_VENVS=()
 PNPM_REMOVED=0
 purge_artifacts() {
@@ -659,7 +659,7 @@ is_pnpm_linked() {
 
 # Print what still resolves into the uv interpreter dir $1, and fail if
 # nothing does. Checked: the venvs Tier 4 keeps, .venv dirs of agent worktrees
-# 1-3 levels deep (the scan skips them), uv tools, links in ~/.local/bin (a
+# in repos 1-3 levels deep, as find_git_repos finds them (the scan skips them), uv tools, links in ~/.local/bin (a
 # python3.X installed with `uv python install --default`), and running
 # processes. Not checked: venvs elsewhere in HOME or outside the scanned tree.
 uv_python_user() {
@@ -667,7 +667,7 @@ uv_python_user() {
   uvpy=$(readlink -f -- "$1" 2>/dev/null) || return 1
   local -a cands=()
   for p in ${KEPT_VENVS[@]+"${KEPT_VENVS[@]}"}; do cands+=( "$p/bin/python" ); done
-  for p in "$WORKSPACES"/{,*/,*/*/}.claude/worktrees/*/.venv \
+  for p in "$WORKSPACES"/{*/,*/*/,*/*/*/}.claude/worktrees/*/.venv \
            "${HOME_DIR}"/.local/share/uv/tools/*; do
     cands+=( "$p/bin/python" )
   done
@@ -748,6 +748,7 @@ purge_agent_worktrees() {
       printf '  keep    %-54s (%s)\n' "$wt" "$why"
       continue
     fi
+    is_pnpm_linked "$wt/node_modules" && PNPM_REMOVED=$(( PNPM_REMOVED + 1 ))
     purge_path "$wt"
     n=$(( n + 1 ))
   done
@@ -1159,6 +1160,8 @@ purge)
     log 'Tier 3: build artifacts except venvs (rebuild needed)'
     scan_artifacts
     purge_artifacts other
+    log 'Tier 3: leftover agent worktrees'
+    for r in ${grepos[@]+"${grepos[@]}"}; do purge_agent_worktrees "$r"; done
     if (( PNPM_REMOVED )); then
       log "${PNPM_REMOVED} pnpm-linked node_modules: their space frees only when pnpm store prune drops the packages"
       if pnpm_busy; then
@@ -1169,8 +1172,6 @@ purge)
         purge_cmd "pnpm store" "" pnpm store prune
       fi
     fi
-    log 'Tier 3: leftover agent worktrees'
-    for r in ${grepos[@]+"${grepos[@]}"}; do purge_agent_worktrees "$r"; done
     log 'Tier 3 done'
     printf '\n'
   fi
