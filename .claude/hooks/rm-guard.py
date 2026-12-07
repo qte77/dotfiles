@@ -20,7 +20,7 @@ import sys
 import traceback
 
 # Policy (documented in rm-guard.md next to this file):
-# - SCRATCH roots: rm, rmdir, mkdir (and mv, still behind its ask rule) run without a prompt.
+# - SCRATCH roots: rm, rmdir, mkdir and mv run without a hook prompt.
 # - CREATE roots: mkdir only (creation cannot destroy data), relative paths included; a mkdir target the hook cannot
 #   resolve asks only when the literal part before the expansion is absolute and outside these roots;
 #   plus rm/rmdir of regenerable tool caches (CACHE_NAMES).

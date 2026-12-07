@@ -78,6 +78,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `.claude/settings.json`: the blanket `Bash(mv:*)` ask rule is gone. The rm-guard hook already
+  checks both `mv` operands: it asks for a target outside `/tmp`, `/home/vscode/wt` and
+  `/home/vscode/cdpb` (and for every target in a repo), and denies a relative target. An `mv` the
+  hook passes now follows the normal permission flow (permission mode; there is no allow rule for
+  `mv`) instead of always asking
 - `.claude/hooks/rm-guard.py`: a relative `rm`, `rmdir` or `mv` target is now denied, whatever the
   working directory, with the reason "use an absolute path for '<target>' (relative targets are
   denied)", so Claude retries with an absolute path. The cwd and `cd` resolution for these targets
