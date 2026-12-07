@@ -267,6 +267,17 @@ check ask 'env -C /tmp rm -rf /workspaces/q'
 check ask 'ln -s /workspaces/q /tmp/l; rm -rf /tmp/l/'
 check ask 'ln -s /workspaces/q /tmp/x/l && rm -rf /tmp/x/l/*'
 check ask 'cp -s /workspaces/q /tmp/l; rm -rf /tmp/l'
+# dotfiles#63 review B1: an mv through a link made, or a directory renamed, earlier in the same command asks
+check ask 'ln -s /workspaces/qte77/dotfiles /tmp/fx/newl && mv /tmp/fx/newl/README.md /tmp/fx/b'
+check ask 'mv /tmp/fx/dir2 /tmp/fx/dir3 && rm -rf /tmp/fx/dir3/link/docs'
+check ask 'mv /tmp/fx/dir2 /tmp/fx/dir3 && mv /tmp/fx/dir3/link/a /tmp/fx/b'
+check ask 'mv /tmp/a /tmp/b && mv /tmp/b /tmp/c'
+check pass 'mv /tmp/a /tmp/b'
+check ask "bash <<'EOF'${nl}ln -s /workspaces /tmp/x/l${nl}EOF${nl}mv /tmp/x/l/q /tmp/x/b" /tmp
+# ... and a relative target still denies, after an ln or an mv
+check deny 'ln -s /workspaces/q /tmp/x/l && mv a b'
+check deny 'mv /tmp/a /tmp/b && rm -rf c'
+check deny 'mv /tmp/a /tmp/b && mv c /tmp/d'
 mkdir -p "$tmp/sym" && ln -sfn /workspaces "$tmp/sym/node_modules"
 check ask 'rm -rf node_modules/' "$tmp/sym"
 rm -f "$tmp/sym/node_modules" && rmdir "$tmp/sym"

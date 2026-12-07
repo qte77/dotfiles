@@ -1316,7 +1316,7 @@ def segment_reasons(parsed: list[list[str]], ops: list[str], command: str, cwd: 
     # runs by pattern with its command after the pattern word; from either on, every guarded command asks.
     deferred = None
     untracked = untracked_directory(parsed, command)
-    symlinked = False
+    symlinked = moved = False
     if untracked:
         cwd = None
     for k, words in enumerate(parsed):
@@ -1338,15 +1338,22 @@ def segment_reasons(parsed: list[list[str]], ops: list[str], command: str, cwd: 
         if words[0].lstrip("({") == "cd":
             cwd = None if untracked else track_cd([w.lstrip("({") for w in words], cwd)
             continue
-        # Reason: a symlink made earlier in the same command does not exist yet when realpath runs.
+        # Reason: a symlink made, or a path moved, earlier in the same command is not in place yet when realpath runs
+        # (dotfiles#63 review B1: `mv d1 d2 && rm -rf d2/link/x` resolves d2/link inside the root).
+        names = {os.path.basename(w) for w in words}
         if makes_symlink(words):
             symlinked = True
-        elif (symlinked or linked) and any(os.path.basename(w) in ("rm", "rmdir") for w in words):
+        elif names & {"rm", "rmdir", "mv"} and (moved or (symlinked or linked) and "mv" in names):
+            # Reason: the target is still checked, so a relative target keeps its deny.
+            reasons.append("a path is moved earlier in the same command" if moved
+                           else "a symlink is created in the same command")
+        elif (symlinked or linked) and names & {"rm", "rmdir"}:
             reasons.append("a symlink is created in the same command")
             # Reason (#59 review B2): a symlink from another part of the command (linked) adds the ask but still
             # checks the target, so a relative target in a data body keeps its deny.
             if symlinked:
                 continue
+        moved = moved or "mv" in names
         reason = outside_target(words, env, cwd)
         if reason:
             reasons.append(reason)
