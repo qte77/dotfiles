@@ -8,6 +8,8 @@ import pathlib
 import subprocess
 import time
 
+import pytest
+
 SCRIPT = (
     pathlib.Path(__file__).resolve().parent.parent / "scripts" / "disk-cleanup.sh"
 )
@@ -151,10 +153,16 @@ def uv_python(tmp_path):
     return interp
 
 
-def venv(tmp_path, repo, interp, age):
-    v = tmp_path / "ws" / repo / ".venv"
+def make_venv(v, interp):
+    """A venv at v as uv writes it: bin/python links to interp, pyvenv.cfg names its home."""
     (v / "bin").mkdir(parents=True)
     (v / "bin" / "python").symlink_to(interp)
+    (v / "pyvenv.cfg").write_text(f"home = {interp.parent}\nversion_info = 3.12\n")
+    return v
+
+
+def venv(tmp_path, repo, interp, age):
+    v = make_venv(tmp_path / "ws" / repo / ".venv", interp)
     os.utime(v, (age, age))
     return v
 
@@ -228,6 +236,21 @@ def test_tier_3_dry_run_says_pnpm_node_modules_free_space_only_after_prune(tmp_p
     assert not log.exists()
 
 
+def test_tier_3_does_not_prune_when_no_pnpm_node_modules_were_removed(tmp_path):
+    bindir, log = stub_tools(tmp_path)
+    nm = tmp_path / "ws/app/node_modules"
+    (nm / "left-pad").mkdir(parents=True)
+    os.utime(nm, (OLD, OLD))
+    r = run(tmp_path, "--no-sizes", "3", path=bindir)
+    assert r.returncode == 0, r.stderr
+    assert not nm.exists()
+    # Tier 3 includes Tier 1, which prunes once on its own; Tier 3 adds no second prune.
+    t3 = r.stdout[r.stdout.index("Tier 3"):]
+    assert "pnpm store prune" not in t3
+    assert "pnpm-linked" not in t3
+    assert log.read_text().count("pnpm store prune") == 1
+
+
 def test_tier_4_keeps_uv_python_while_a_local_bin_link_uses_it(tmp_path):
     interp = uv_python(tmp_path)
     bindir = tmp_path / "home/.local/bin"
@@ -261,6 +284,50 @@ def test_tier_4_keeps_uv_python_while_a_process_runs_from_it(tmp_path):
         proc.wait()
     assert r.returncode == 0, r.stderr
     assert f"running pid {proc.pid}" in r.stdout
+
+
+@pytest.mark.parametrize(
+    "where",
+    ["ws/app/.venv-extra", "ws/some app/svc/env", "home/.venvs/tool"],
+)
+def test_tier_4_keeps_uv_python_while_a_venv_not_named_dotvenv_uses_it(tmp_path, where):
+    # Tier 4 deletes only dirs named .venv, so these venvs survive the run and
+    # would break if their interpreter went.
+    interp = uv_python(tmp_path)
+    v = make_venv(tmp_path / where, interp)
+    r = run(tmp_path, "--dry-run", "--no-sizes", "4")
+    assert r.returncode == 0, r.stderr
+    uvpy = tmp_path / "home/.local/share/uv/python"
+    assert f"keep    {uvpy}" in r.stdout
+    assert str(v) in r.stdout.split(f"keep    {uvpy}")[1].splitlines()[0]
+    assert f"would remove {uvpy}" not in r.stdout
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a mode-0 dir")
+def test_tier_4_keeps_uv_python_when_the_venv_scan_fails(tmp_path):
+    uv_python(tmp_path)
+    locked = tmp_path / "ws/locked"
+    locked.mkdir(parents=True)
+    locked.chmod(0)
+    try:
+        r = run(tmp_path, "--dry-run", "--no-sizes", "4")
+    finally:
+        locked.chmod(0o755)
+    assert r.returncode == 0, r.stderr
+    uvpy = tmp_path / "home/.local/share/uv/python"
+    assert f"keep    {uvpy}" in r.stdout
+    assert "check failed" in r.stdout.split(f"keep    {uvpy}")[1].splitlines()[0]
+    assert f"would remove {uvpy}" not in r.stdout
+
+
+def test_tier_4_keeps_uv_python_when_its_path_cannot_be_resolved(tmp_path):
+    uvpy = tmp_path / "home/.local/share/uv/python"
+    uvpy.parent.mkdir(parents=True)
+    uvpy.symlink_to(uvpy)  # a link loop: readlink -f fails
+    r = run(tmp_path, "--dry-run", "--no-sizes", "4")
+    assert r.returncode == 0, r.stderr
+    assert f"keep    {uvpy}" in r.stdout
+    assert "check failed" in r.stdout.split(f"keep    {uvpy}")[1].splitlines()[0]
 
 
 def pnpm_node_modules(root):

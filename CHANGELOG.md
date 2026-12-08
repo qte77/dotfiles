@@ -120,8 +120,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `scripts/disk-cleanup.sh` Tier 4 no longer deletes `~/.local/share/uv/python` while something
   left after the run still resolves into it: a venv Tier 4 keeps, an agent worktree's `.venv`
-  (in a repo 1-3 levels deep), a uv tool, a link in `~/.local/bin`, or a running process. Venvs elsewhere
-  in HOME or outside the scanned tree are not checked
+  (in a repo 1-3 levels deep), a uv tool, a link in `~/.local/bin`, any venv whose `pyvenv.cfg`
+  `home` points into it (up to 8 levels under WORKSPACES and HOME, so also venvs not named
+  `.venv`, which Tier 4 does not delete), or a running process. Venvs deeper than that, outside
+  both trees, or on another filesystem mounted inside them are not checked. When a check fails (an unreadable dir, a path that cannot be
+  resolved), the interpreters stay and the run says "check failed"
 - `scripts/disk-cleanup.sh` Tier 3 reports how many pnpm-linked `node_modules` it removes, also
   inside removed agent worktrees, then runs `pnpm store prune`: their files are hardlinks into the store, so deleting them freed
   nothing on its own. Skipped while pnpm runs; with `--defer` it says to prune once the deletes
