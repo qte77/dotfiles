@@ -78,6 +78,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `.claude/settings.json`: the blanket `Bash(mv:*)` ask rule is gone. The rm-guard hook already
+  checks both `mv` operands: it asks for a target outside `/tmp`, `/home/vscode/wt` and
+  `/home/vscode/cdpb` (and for every target in a repo), and denies a relative target. An `mv` the
+  hook passes now follows the normal permission flow (permission mode; there is no allow rule for
+  `mv`) instead of always asking. The hook now also asks for an `mv` after an `ln` or `cp -s`, and
+  for any `rm`, `rmdir` or `mv` after an `mv`, in the same command: the link or moved path is not in
+  place yet when the hook resolves the target (so `mv /tmp/a /tmp/b && mv /tmp/b /tmp/c` asks)
 - `.claude/hooks/rm-guard.py`: a relative `rm`, `rmdir` or `mv` target is now denied, whatever the
   working directory, with the reason "use an absolute path for '<target>' (relative targets are
   denied)", so Claude retries with an absolute path. The cwd and `cd` resolution for these targets
@@ -174,6 +181,104 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `~/.claude/hooks` stays a symlink since directories aren't affected by this failure mode.
 
 ### Security
+
+- `.claude/hooks/rm-guard.py` (#61, from the review of #60). Each case below has a test row in `rm-guard-test.sh`:
+  - A redirect before the command word (`2>/tmp/e rm -rf /workspaces/q`, `< f mv ...`, `>|f rm ...`, `&>f rm ...`,
+    `{fd}>f rm ...`, `2> f rm ...`) hid the command, which bash still runs, so it passed; the command after it is
+    now checked, also for `trap` and `eval` after such a redirect. Only plain forms are skipped this way (review of
+    #62): after any other redirect, such as `>&f`, `N>&$X`, `>\|`, `<<<''` or a target holding `$( )`, the hook does
+    not guess the command word and asks when a later word is `rm`, `rmdir`, `mv`, `mkdir`, `trap` or `eval`.
+    Round 2 of that review: only a target that is one plain literal word is skipped, a redirect inside an
+    assignment word (`A=1>$(x) rm ...`) is not, a later word is matched with `$` removed (`$'rm'`), and after a
+    skipped redirect the command word is read as in the bare form. Round 3: a bare `{` or `(` in a redirect
+    target no longer counts as nesting, so `echo hi >/tmp/x/{ ; rm -rf /workspaces/q` checks the `rm`; a blank or
+    operator inside an expansion, backticks or the array value of an assignment word stays in that word
+    (`A=(a b)>f rm ...`, `A=$(true; echo 1) rm ...`, ``A=`echo a b` rm ...``); the stand-ins for those blanks widen the reserved range to U+E006.
+  - A long run of redirects before the command word is read in linear time (40,000 repeats of "> e" in under 6
+    seconds).
+  - The `${ }` scans in `expand` and the `${!x:=}` check are linear; a long run of unclosed `${` took 23 to 92
+    seconds at 240,000 to 300,000 characters.
+  - `UID`, `EUID`, `PPID`, `BASHOPTS`, `SHELLOPTS` and `BASH_VERSINFO` (read-only, so bash refuses the
+    assignment), `GROUPS` (bash ignores it) and `COPROC_PID` (bash sets it when a coproc starts) are never trusted.
+  - `rm-guard.md` now lists the known gaps from #61 that this change leaves open, with pass rows that mark them.
+  - In a command that names a shell, a here-string passes only when a listed command receives it (review of #62,
+    round 2): a filter (`grep`, `sed` without `e`/`w`/`-i`, `wc`, `head`, `tail`, `sort` without `-o`, `uniq`
+    without an output file, `cut`, `tr`, `jq`, `base64`) or a top-level `while read [-r] NAME; do ...; done` loop
+    of those plus `echo`, `printf` and `:`, with no `>`, pipe or `&` after it, and no wrapper, `tee`, `dd`,
+    `alias`, `hash`, `PATH` write or process substitution in the command. Before, any shell named in the command
+    made it ask (`grep x <<< "$s"; bash run.sh` now passes; `read -r c <<< "$s"; bash -c "$c"` asks). Round 3:
+    `sed` is no longer listed; each receiver word is literal or a plain `$NAME` (`sort` and `uniq` take no `$` or
+    glob), `printf` needs a literal format, `declare`, `typeset`, `local`, `BASH_CMDS` and `BASH_ALIASES` make it
+    ask, and only whole `/dev/null` and 1-to-2 dup redirects are dropped (`>/dev/null.sh` is a file).
+  - `mkdir` asks only when its target is known to land outside the scratch roots and `/workspaces` (owner request,
+    review of #62). A resolved target is judged after normalising `..` (`mkdir -p /tmp/x/../y` passes,
+    `/tmp/../etc/x` asks). A target with an expansion the hook cannot resolve (`$(dirname "$f")`, a loop variable,
+    an untracked or forgotten name, `${ }`, a glob) is judged by the literal part before it: an absolute one outside
+    asks (`mkdir /etc/$x`), anything else passes, although the expansion may hold `..`. A relative literal part that
+    climbs with `..` still asks, and a leading `~` is read as the home directory (`~/wt/x` passes, `~/x` asks).
+    A brace list is judged per word it expands to (`mkdir {/etc/a,/tmp/x/a}` asks), more than 64 words ask.
+    Round 3: an alternative may hold a `$` (`mkdir {/etc/a,$HOME}` asks), a list the hook cannot split (a nested
+    brace, a backtick) asks, and the limit counts the final words (six `{a,b}` pass, seven ask).
+  - A target under `/proc` or `/dev` is never inside a root (review of #62, round 3): realpath read
+    `/proc/self/cwd` as the hook's own directory, so `rm -rf /proc/self/cwd/x` passed when the hook ran inside a
+    scratch root. A `cd` into `/proc` or `/dev` leaves the directory unknown.
+- `.claude/hooks/rm-guard.py` (#57, items 3, 4, 6 to 9 and 11): writes to a tracked variable that the segment walk
+  did not see. Each case below has a test row in `rm-guard-test.sh`, and each ask row was run in bash:
+  - A `trap` for any condition but `EXIT` (it may run between segments), `${!x:=}`, and `eval` spelled `$'eval'` or
+    held in a variable the command assigns now turn off variable tracking.
+  - A write inside code bash evaluates now untrusts the name: `$( )`, backticks, `<( )`, `${ }` and `NAME=( )`
+    bodies, arithmetic (`((D++))`, `$((D=7))`, `$[D=5]`, `${a[D=5]}`, `let D++`, `for ((...))`) and a descriptor
+    stored in it (`exec {D}>f`). So does a name after an attached option or before a redirect (`printf -vD`,
+    `read -aD`, `unset D</dev/null`) and a name built by brace expansion (`declare {D,E}=...`).
+  - Names bash sets itself (`PWD`, `_`, `REPLY`, `BASH_REMATCH` and others) are never trusted.
+  - `mkdir` with a `${ }` form other than `${D}` of a name the command assigns (`${D:-q}`, `${D%x}`, `${D[0]}`,
+    `${D@Q}`), an indirect `${!x}`, or a `${ }` holding `..` now asks; a loop variable keeps the literal-prefix rule.
+- `.claude/hooks/rm-guard.py` (#57, items 1, 2, 5 and 10). Each case below has a test row in `rm-guard-test.sh`:
+  - A comment ending in a backslash was joined to the next line, which bash runs (`echo hi # c \`, newline,
+    `rm -rf /workspaces/q`). Comments are now stripped before continuations are joined, and a `#` after a
+    backslash-newline that follows a blank starts a comment (a backslash that ends a comment stays comment text).
+  - An assignment in a heredoc fed to a shell (`bash <<'EOF'`, `D=/tmp/x`, `EOF`) was trusted in the outer
+    command, and an outer value was trusted inside the body. Each fed body is now also checked on its own, with no
+    outer value; a command whose heredoc line names a shell (`bash <<'EOF'`) trusts no variable and is also checked
+    with every body dropped, so quotes in a kept body cannot hide a command outside it.
+  - A shell fed in forms other than a shell name before the `<<` on its line (`(bash)`, `{ bash; }`, `<<EOF bash`,
+    `cat <<EOF | bash`, `{ cat <<EOF`...`} | bash`, `exec <<EOF`...`bash`, a fifo, quoted or split names, `ksh`,
+    `. /dev/stdin`, `source /dev/stdin`) had its body dropped as data. Bodies now count as fed, and are checked as
+    commands, when a shell name stands anywhere in the command outside the bodies. A script written with a heredoc
+    and run in the same command now asks.
+  - A newline inside a multi-line `a=( )` while a heredoc is pending now asks.
+  - Review fixes (#59): a backslash after another backslash, or at the end of a comment, no longer joins the next
+    line when looking for a shell name or a guarded command; only bodies whose own line names a shell stay in the
+    command, so a quote in a data body cannot hide one; a symlink made in one part of a fed command makes an `rm`
+    in another part ask; an unquoted body asks for any variable and for a quote after a backslash, an expansion or
+    a bracket; more shells and source forms count as feeds (`rbash`, `zsh5`, `bash-static`, `pwsh`, `su`, `eval`,
+    `sudo -s`, `$SHELL`, `${BASH}`, `$( )` or backticks as a command word, a redirect or assignment before `.`);
+    a here-string in a fed command asks; a deny from a body fed only through a shell named elsewhere becomes an
+    ask; and each distinct text is checked once per command (10 nested heredocs took about 190 s). Fix round 2
+    (CodeQL): the redirect part of the source-word pattern no longer backtracks exponentially (24 repeats of `<<!`
+    and a blank took about 19 s), and text outside the bodies longer than 4096 characters counts as feeding them.
+- `.claude/hooks/rm-guard.py` (#55, review follow-ups of #54). Each case below has a test row in `rm-guard-test.sh`:
+  - Text that only looked like a heredoc (`<<<EOF`, `"<<EOF"`, `$((1<<EOF))`, `$[ ]`, `${ }`, a comment) hid
+    the lines after it, which bash runs. One linear scan now finds heredocs only where bash starts one, reads
+    several on one line in order, and ends an empty body at its own closing line. Where it could disagree with
+    bash on a body's start or end (a quote left open, `<<` in `a=( )`, a delimiter that is not a plain word, a
+    closing line with extra blanks, a heredoc in backticks or `$( )` closed on its line, a newline in a `$( )`
+    opened after the `<<`, a closing line that backslash-newline joining forms or breaks, `<<` in an array
+    subscript), the command asks.
+  - A `#` inside a word (`$(true)#`, `\ #`, `a\`-newline-`#`) was taken for a comment, which hid the rest of its
+    line. A comment now starts only at the start of a word, as in bash. Where the comment's end is unclear (after
+    a `)`, with a backtick in it, or after a `$( )` or backticks inside double quotes), the comment is dropped and
+    the command asks.
+  - An assignment that may not run (`false && D=/tmp/x; rm -rf $D/...`, after `||`, before `&` or `|`, or in a
+    loop, conditional, group, subshell or `coproc` body) was trusted. It now counts only when bash surely runs
+    it; behind `&&` it counts for the commands joined to it by `&&`.
+  - `coproc NAME (rm ...)` now asks.
+  - `printf -v $Y`, `read $Y` and `export $Y=...` can set any name, so they turn off variable tracking.
+  - A 100,000-character word took minutes (the old heredoc pattern backtracked); it now takes about 0.4 s.
+  - Malformed input exited 1 with a traceback. The hook now answers "ask" ("rm-guard: internal error") and
+    exits 0, so it fails closed without `"onFailure": "block"`.
+  - `rm-guard.md` now names `eval`, `sh -c`/`bash -c`, `env -S`, aliases and a heredoc piped to a shell as
+    outside the check.
 
 - `.claude/hooks/rm-guard.py` (#51): seven forms ran an `rm` the hook never saw, so it passed with no
   prompt. Each now asks, with a case in `rm-guard-test.sh`:

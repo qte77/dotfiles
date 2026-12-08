@@ -69,9 +69,6 @@
       "Bash(rmdir /home/vscode/cdpb/*)",
       "Bash(rmdir /home/vscode/wt/*)",
       "Bash(rmdir /tmp/*)"
-    ],
-    "ask": [
-      "Bash(mv:*)"
     ]
   }
 }
