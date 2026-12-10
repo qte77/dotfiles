@@ -432,7 +432,6 @@ def test_archive_transcripts_idle_cutoff_can_be_lowered(tmp_path):
     assert len(archives(tmp_path)) == 1
 
 
-
 def test_archive_rejects_a_non_numeric_idle_cutoff(tmp_path):
     t = session(tmp_path, "-p", "s1", OLD)
     r = run(tmp_path, "archive", "--transcripts", extra_env={"SESSION_IDLE_H": "1w"})
@@ -440,6 +439,13 @@ def test_archive_rejects_a_non_numeric_idle_cutoff(tmp_path):
     assert "SESSION_IDLE_H must be a whole number" in r.stderr
     assert t.exists()
     assert archives(tmp_path) == []
+
+
+def test_tiers_ignore_the_archive_idle_cutoff(tmp_path):
+    r = run(tmp_path, "--dry-run", "1", extra_env={"SESSION_IDLE_H": "1w"})
+    assert r.returncode == 0, r.stderr
+    assert "SESSION_IDLE_H" not in r.stderr
+
 
 def stale_agent_worktree(tmp_path):
     """A repo with one agent worktree that Tier 3 may remove."""

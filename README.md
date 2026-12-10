@@ -90,7 +90,7 @@ Existing machines keep their own `settings.json` (copied no-clobber), so the wir
 only new installs; add the `SessionStart` entry by hand elsewhere.
 
 Tests: `uv run --no-project --with pytest pytest tests`. CI (`.github/workflows/tests.yml`) runs
-them, plus `shellcheck scripts/*.sh`, on every pull request and push to main.
+them, plus `shellcheck scripts/*.sh`, on pull requests into main and on pushes to main.
 
 ### Project scaffolding
 

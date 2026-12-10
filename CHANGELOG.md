@@ -13,7 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `.github/workflows/tests.yml`: runs `shellcheck scripts/*.sh` and pytest over `tests/` (pinned
   pytest in a throwaway venv) on pull requests and pushes to main, read-only token, SHA-pinned
-  checkout. It is the first CI job that runs the tests; until now they ran only locally
+  checkout, on `ubuntu-26.04` (pinned, so an image move cannot turn main red unnoticed;
+  `.github/actionlint.yaml` declares the label, which actionlint 1.7.12 predates). It is the
+  first CI job that runs the tests; until now they ran only locally
 - `.claude/hooks/due-check.py` (SessionStart: `startup`, `resume`, `clear`, `fork`): reminds about
   recurring tasks from `~/.claude/due-check.json` (name, project dir, interval in days, message of
   at most 500 characters), only in the matching project, using date stamps under
@@ -83,7 +85,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `scripts/disk-cleanup.sh archive` packs only sessions idle for `SESSION_IDLE_H` hours (default
   168, 7 days; set the variable to change it), not the 24 h `ACTIVE_AGE_H` that marks repos and
-  artifacts in use, so a session paused for a few days keeps its subagent transcripts in place
+  artifacts in use, so a session paused for a few days keeps its subagent transcripts in place.
+  `archive` rejects a value that is not a whole number; other modes ignore the variable
 - `.claude/settings.json`: the blanket `Bash(mv:*)` ask rule is gone. The rm-guard hook already
   checks both `mv` operands: it asks for a target outside `/tmp`, `/home/vscode/wt` and
   `/home/vscode/cdpb` (and for every target in a repo), and denies a relative target. An `mv` the

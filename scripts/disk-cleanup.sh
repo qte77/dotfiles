@@ -170,10 +170,6 @@ for arg in "$@"; do
 done
 
 (( SIZES == -1 )) && SIZES=$DRY_RUN
-# Reason: find -newermt with a non-number fails silently, and every session
-# would then count as idle.
-[[ "$SESSION_IDLE_H" =~ ^[0-9]+$ ]] \
-  || { printf 'SESSION_IDLE_H must be a whole number of hours, got: %s\n' "$SESSION_IDLE_H" >&2; exit 2; }
 
 T0=$SECONDS
 log() { printf '[%4ds] %s\n' "$(( SECONDS - T0 ))" "$*"; }
@@ -1335,6 +1331,10 @@ restore)
   ;;
 
 archive)
+  # Reason: find -newermt with a non-number fails silently, and every session
+  # would then count as idle.
+  [[ "$SESSION_IDLE_H" =~ ^[0-9]+$ ]] \
+    || { printf 'SESSION_IDLE_H must be a whole number of hours, got: %s\n' "$SESSION_IDLE_H" >&2; exit 2; }
   log "Archive: subagent transcripts of sessions idle for ${SESSION_IDLE_H}h -> ${ARCHIVE_DIR}"
   # Reason: transcripts first. Archiving a session's subagents removes a dir
   # inside it, which makes the session look active again for SESSION_IDLE_H.
