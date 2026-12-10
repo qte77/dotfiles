@@ -31,6 +31,29 @@ def run(tmp_path, *args, path=None):
     )
 
 
+def idle_binary(dest):
+    """Copy the system shell to `dest`, so a process can run from that path.
+
+    Not /bin/sleep: where it is a multi-call binary that checks its own name
+    (uutils coreutils on Ubuntu 26.04), a renamed copy refuses to run.
+    """
+    dest.write_bytes(pathlib.Path(os.path.realpath("/bin/sh")).read_bytes())
+    dest.chmod(0o755)
+
+
+def start_idle(exe, argv0):
+    """Run `exe` until killed; the builtin `read` keeps /proc/PID/exe on it."""
+    return subprocess.Popen(
+        [argv0, "-c", "read x"], executable=str(exe), stdin=subprocess.PIPE
+    )
+
+
+def stop(proc):
+    proc.kill()
+    proc.wait()
+    proc.stdin.close()
+
+
 def session(tmp_path, project, sid, age):
     """A main transcript plus its session dir, both last written at `age`."""
     proj = tmp_path / "claude" / "projects" / project
@@ -123,20 +146,19 @@ def test_tier_1_keeps_an_old_claude_version_that_is_running(tmp_path):
     versions.mkdir(parents=True)
     old, cur = versions / "1.0.0", versions / "2.0.0"
     for v in (old, cur):
-        v.write_bytes(pathlib.Path("/bin/sleep").read_bytes())
-        v.chmod(0o755)
+        idle_binary(v)
     stale = versions / "0.9.0"
     stale.write_bytes(b"x")
     bindir = tmp_path / "bin"
     bindir.mkdir()
     (bindir / "claude").symlink_to(cur)
-    # Its command line reads `claude 30`, as a live session reads `claude --resume`.
-    proc = subprocess.Popen(["claude", "30"], executable=str(old))
+    # Its command line starts `claude`, as a live session reads `claude --resume`.
+    proc = start_idle(old, "claude")
     try:
         os.environ["PATH"] = f"{bindir}:{os.environ['PATH']}"
         r = run(tmp_path, "--dry-run", "1")
     finally:
-        proc.kill()
+        stop(proc)
         os.environ["PATH"] = os.environ["PATH"].split(":", 1)[1]
     assert r.returncode == 0, r.stderr
     assert f"keep    {old}" in r.stdout
@@ -274,14 +296,12 @@ def test_tier_4_keeps_uv_python_while_an_agent_worktree_venv_uses_it(tmp_path):
 
 def test_tier_4_keeps_uv_python_while_a_process_runs_from_it(tmp_path):
     interp = uv_python(tmp_path)
-    interp.write_bytes(pathlib.Path("/bin/sleep").read_bytes())
-    interp.chmod(0o755)
-    proc = subprocess.Popen([str(interp), "30"])
+    idle_binary(interp)
+    proc = start_idle(interp, str(interp))
     try:
         r = run(tmp_path, "--dry-run", "--no-sizes", "4")
     finally:
-        proc.kill()
-        proc.wait()
+        stop(proc)
     assert r.returncode == 0, r.stderr
     assert f"running pid {proc.pid}" in r.stdout
 
