@@ -11,6 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `.github/workflows/tests.yml`: runs `shellcheck scripts/*.sh` and pytest over `tests/` (pinned
+  pytest in a throwaway venv) on pull requests and pushes to main, read-only token, SHA-pinned
+  checkout. It is the first CI job that runs the tests; until now they ran only locally
 - `.claude/hooks/due-check.py` (SessionStart: `startup`, `resume`, `clear`, `fork`): reminds about
   recurring tasks from `~/.claude/due-check.json` (name, project dir, interval in days, message of
   at most 500 characters), only in the matching project, using date stamps under
