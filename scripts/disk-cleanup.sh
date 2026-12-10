@@ -12,7 +12,7 @@
 #             whether git tracks them (read-only; deleting them is your call)
 #   home      dirs of 100MB or more under HOME with their last write, so unused
 #             tool installs show up (read-only; deleting them is your call)
-#   archive   pack the subagent transcripts of sessions idle for ACTIVE_AGE_H
+#   archive   pack the subagent transcripts of sessions idle for SESSION_IDLE_H
 #             into one .tar.zst each, verify, then delete the originals
 #             (lossless). Restore one: tar -C <session dir> -I zstd -xf <archive>
 #             With --transcripts it also compresses idle main transcripts.
@@ -127,6 +127,7 @@ GIT_AGGRESSIVE=0
 DEFER=0
 GIT_TMP_AGE_H=24  # leave tmp packs younger than this alone; a git op may own them
 ACTIVE_AGE_H=24   # a repo committed/staged or an artifact rebuilt this recently is in use
+SESSION_IDLE_H=${SESSION_IDLE_H:-168}  # archive only Claude sessions idle this long (7 days)
 SIZES=-1          # -1 = auto (on for --dry-run, off otherwise)
 TOOL_TIMEOUT=600  # seconds before a cache-clean subcommand is given up on
 
@@ -169,6 +170,10 @@ for arg in "$@"; do
 done
 
 (( SIZES == -1 )) && SIZES=$DRY_RUN
+# Reason: find -newermt with a non-number fails silently, and every session
+# would then count as idle.
+[[ "$SESSION_IDLE_H" =~ ^[0-9]+$ ]] \
+  || { printf 'SESSION_IDLE_H must be a whole number of hours, got: %s\n' "$SESSION_IDLE_H" >&2; exit 2; }
 
 T0=$SECONDS
 log() { printf '[%4ds] %s\n' "$(( SECONDS - T0 ))" "$*"; }
@@ -625,9 +630,12 @@ scan_artifacts() {
 # $1 = venv | other: purge the scanned artifacts of that kind.
 # Records the venvs it keeps in KEPT_VENVS and the ones it removes in
 # PURGED_VENVS. PNPM_REMOVED counts the pnpm-linked node_modules that Tier 3
-# removes, here and with agent worktrees.
+# removes, here and with agent worktrees. DRY_GONE_WORKTREES lists the agent
+# worktrees a dry run reports as removed: a real run has deleted them, venvs
+# included, before Tier 4 checks who still uses the uv interpreters.
 KEPT_VENVS=()
 declare -A PURGED_VENVS=()
+DRY_GONE_WORKTREES=()
 PNPM_REMOVED=0
 purge_artifacts() {
   local dir kind
@@ -661,6 +669,15 @@ is_pnpm_linked() {
     && [[ -e "$1/.modules.yaml" || -d "$1/.pnpm" ]]
 }
 
+# True when $1 lies inside an agent worktree that this dry run reports as removed.
+dry_gone() {
+  local w
+  for w in ${DRY_GONE_WORKTREES[@]+"${DRY_GONE_WORKTREES[@]}"}; do
+    [[ "$1" == "$w"/* ]] && return 0
+  done
+  return 1
+}
+
 # True when path $2 (as written, or resolved) is the uv interpreter dir $1 or
 # lies inside it; $3 is $1 resolved.
 in_uv_python() {
@@ -675,11 +692,14 @@ in_uv_python() {
 # repos 1-3 levels deep, as find_git_repos finds them (the scan skips them), uv
 # tools, links in ~/.local/bin (a python3.X installed with `uv python install
 # --default`), running processes, and every venv whose pyvenv.cfg `home`
-# points into $1 (up to 8 levels under WORKSPACES and HOME, skipping .git,
-# node_modules, site-packages, ~/.cache and the venvs this run removes). Not checked:
-# venvs deeper than that, outside both trees, or on another filesystem mounted
-# inside them (the scan stays on one device). Fails closed: when a check cannot
-# run, it prints "check failed" and the dir stays.
+# points into $1 (up to 8 levels under WORKSPACES and HOME, either followed
+# when it is a symlink, skipping .git, node_modules, site-packages, ~/.cache,
+# the venvs this run removes and, in a dry run, the agent worktrees Tier 3
+# would remove). Not checked: venvs deeper than that, outside both trees, or
+# on another filesystem mounted inside them (the scan stays on one device), and
+# processes whose /proc/PID/exe cannot be read (another user's), which count
+# as not using it. Fails closed: when a check cannot run, it prints "check
+# failed" and the dir stays.
 uv_python_user() {
   local uvpy p t c h line rc=''
   [[ -e "$1" || -L "$1" ]] || return 1   # nothing there to delete
@@ -693,6 +713,7 @@ uv_python_user() {
   done
   for p in "${HOME_DIR}"/.local/bin/*; do cands+=( "$p" ); done
   for p in "${cands[@]}"; do
+    dry_gone "$p" && continue
     t=$(readlink -f -- "$p" 2>/dev/null) || continue
     [[ "$t" == "$uvpy"/* ]] && { printf 'used by %s' "${p%/bin/python}"; return 0; }
   done
@@ -706,6 +727,7 @@ uv_python_user() {
   while IFS= read -r -d '' c; do
     case "$c" in rc=*) rc="${c#rc=}"; continue ;; esac
     [[ -n "${PURGED_VENVS[$(dirname -- "$c")]:-}" ]] && continue
+    dry_gone "$c" && continue
     [[ -r "$c" ]] || { printf 'check failed: cannot read %s' "$c"; return 0; }
     h=''
     while IFS= read -r line || [[ -n "$line" ]]; do
@@ -715,7 +737,7 @@ uv_python_user() {
     done < "$c"
     [[ -n "$h" ]] && in_uv_python "$1" "$h" "$uvpy" \
       && { printf 'used by %s' "$(dirname -- "$c")"; return 0; }
-  done < <(find "${roots[@]}" -xdev -maxdepth 8 \
+  done < <(find -H "${roots[@]}" -xdev -maxdepth 8 \
              \( -name .git -o -name node_modules -o -name site-packages \
                 -o -name '.disk-cleanup-trash.*' -o -path "${HOME_DIR}/.cache" -o -path "$1" \) -prune \
              -o -name pyvenv.cfg -type f -print0 2>/dev/null
@@ -790,6 +812,7 @@ purge_agent_worktrees() {
       continue
     fi
     is_pnpm_linked "$wt/node_modules" && PNPM_REMOVED=$(( PNPM_REMOVED + 1 ))
+    (( DRY_RUN )) && ! is_offload_link "$wt" && DRY_GONE_WORKTREES+=( "$wt" )
     purge_path "$wt"
     n=$(( n + 1 ))
   done
@@ -842,7 +865,7 @@ data_git_state() {
 # Reason: recursive on purpose - an append to a nested agent-*.jsonl does not
 # touch any directory's mtime.
 session_idle() {
-  [[ -z "$(find "$1" "$1.jsonl" -newermt "${ACTIVE_AGE_H} hours ago" -print -quit 2>/dev/null)" ]]
+  [[ -z "$(find "$1" "$1.jsonl" -newermt "${SESSION_IDLE_H} hours ago" -print -quit 2>/dev/null)" ]]
 }
 
 archive_session() {
@@ -1312,9 +1335,9 @@ restore)
   ;;
 
 archive)
-  log "Archive: subagent transcripts of sessions idle for ${ACTIVE_AGE_H}h -> ${ARCHIVE_DIR}"
+  log "Archive: subagent transcripts of sessions idle for ${SESSION_IDLE_H}h -> ${ARCHIVE_DIR}"
   # Reason: transcripts first. Archiving a session's subagents removes a dir
-  # inside it, which makes the session look active again for ACTIVE_AGE_H.
+  # inside it, which makes the session look active again for SESSION_IDLE_H.
   if (( TRANSCRIPTS )); then
     log "Archive: main transcripts of idle, closed sessions"
     archive_transcripts
