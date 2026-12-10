@@ -32,6 +32,17 @@
           }
         ]
       }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"$HOME/.claude/hooks/prompt-reminder.sh\"",
+            "timeout": 5
+          }
+        ]
+      }
     ]
   },
   "attribution": {

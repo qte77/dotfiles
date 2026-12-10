@@ -50,6 +50,9 @@ else
   cp -n "$DOTFILES_DIR/.claude/.claude.json" "$HOME/.claude/.claude.json" 2>/dev/null || true
   cp -n "$DOTFILES_DIR/.claude/settings.json" "$HOME/.claude/settings.json" 2>/dev/null || true
   ln -sfn "$DOTFILES_DIR/.claude/hooks" "$HOME/.claude/hooks"
+  # Skills: no-clobber copy per skill, so user-installed skills stay.
+  mkdir -p "$HOME/.claude/skills"
+  cp -rn "$DOTFILES_DIR/.claude/skills/." "$HOME/.claude/skills/"
 fi
 
 # Copy (not symlink) — WakaTime extension writes to this file directly

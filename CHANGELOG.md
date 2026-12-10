@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `.claude/hooks/prompt-reminder.sh` (UserPromptSubmit): restates the standing rules in one line
+  on every prompt
+- `.claude/skills/`: owner-only `/go`, `/done`, `/wrap` and `/salvage` commands for the prompts
+  the owner retyped most; `install.sh` copies them no-clobber outside Codespaces too
 - `.github/workflows/tests.yml`: runs `shellcheck scripts/*.sh` and pytest over `tests/` (pinned
   pytest in a throwaway venv) on pull requests and pushes to main, read-only token, SHA-pinned
   checkout, on `ubuntu-26.04` (pinned, so an image move cannot turn main red unnoticed;

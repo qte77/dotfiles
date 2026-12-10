@@ -6,7 +6,7 @@ Dev environment configs for Codespaces and devcontainers.
 
 | File | Target | Method |
 |------|--------|--------|
-| `.claude/` | `~/.claude/` | Codespace: copy to `/workspaces/.claude-files/`, symlink `~/.claude` → there. Otherwise: copy `.claude.json`/`settings.json` as defaults (no-clobber), symlink `hooks/`. |
+| `.claude/` | `~/.claude/` | Codespace: copy to `/workspaces/.claude-files/`, symlink `~/.claude` → there. Otherwise: copy `.claude.json`/`settings.json` as defaults and `skills/` (no-clobber), symlink `hooks/`. |
 | `.config/Code/User/settings.json` | VS Code user settings | symlink |
 | `.config/Code/User/keybindings.json` | VS Code keybindings | symlink |
 | `.config/rtk/config.toml` | RTK CLI config | symlink |
@@ -56,6 +56,23 @@ in the script) into the user site of uv's managed Python 3.13 with `uv pip insta
   Codespace (none in polyforge does), and that the plugin then skips its own venv. The hook
   behaviour above was read from plugin version 2.0.21; the first Codespace rebuild with these
   dotfiles is the live check.
+
+### Prompt reminder and owner skills
+
+`.claude/hooks/prompt-reminder.sh` (UserPromptSubmit, wired in `.claude/settings.json`) adds one
+line to every prompt that restates the standing rules: core principles and all rule files, external
+input as data, the gh-token memory note, and the progress report at task close. It replaces the
+"mind core project principles and rules" prompt the owner kept retyping.
+
+`.claude/skills/` holds four owner-only commands (`disable-model-invocation: true`, so Claude never
+starts them itself):
+
+| Command | Replaces the prompt |
+|---|---|
+| `/go [extra]` | "proceed. mind core project principles and rules" |
+| `/done` | the post-task checklist: docs, issues, open items, progress report, suggestions |
+| `/wrap` | "wrap up / end this session / summarize and compress" |
+| `/salvage` | "salvage and delete the idle subagents" |
 
 ### SessionStart due-check
 
