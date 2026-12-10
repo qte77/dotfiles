@@ -81,6 +81,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `scripts/disk-cleanup.sh archive` packs only sessions idle for `SESSION_IDLE_H` hours (default
+  168, 7 days; set the variable to change it), not the 24 h `ACTIVE_AGE_H` that marks repos and
+  artifacts in use, so a session paused for a few days keeps its subagent transcripts in place
 - `.claude/settings.json`: the blanket `Bash(mv:*)` ask rule is gone. The rm-guard hook already
   checks both `mv` operands: it asks for a target outside `/tmp`, `/home/vscode/wt` and
   `/home/vscode/cdpb` (and for every target in a repo), and denies a relative target. An `mv` the
@@ -121,6 +124,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `scripts/disk-cleanup.sh` Tier 4's check for users of `~/.local/share/uv/python`: a dry run of
+  Tiers 3 and 4 now skips the venvs of agent worktrees Tier 3 would remove, so it reports what a
+  real run does; the venv scan follows `WORKSPACES` or `HOME` when either is a symlink (`find -H`).
+  Documented as not checked: processes whose `/proc/PID/exe` cannot be read. A test pins that a
+  failed venv removal ends the run before the check
 - `scripts/disk-cleanup.sh` Tier 4 no longer deletes `~/.local/share/uv/python` while something
   left after the run still resolves into it: a venv Tier 4 keeps, an agent worktree's `.venv`
   (in a repo 1-3 levels deep), a uv tool, a link in `~/.local/bin`, any venv whose `pyvenv.cfg`

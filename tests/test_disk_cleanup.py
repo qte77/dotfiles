@@ -14,15 +14,17 @@ SCRIPT = (
     pathlib.Path(__file__).resolve().parent.parent / "scripts" / "disk-cleanup.sh"
 )
 OLD = time.time() - 48 * 3600  # older than the 24h active-session cutoff
+IDLE = time.time() - 8 * 24 * 3600  # older than the 168h archive idle cutoff
 
 
-def run(tmp_path, *args, path=None):
+def run(tmp_path, *args, path=None, extra_env=None):
     env = {
         "PATH": f"{path}:{os.environ['PATH']}" if path else os.environ["PATH"],
         "HOME": str(tmp_path / "home"),
         "WORKSPACES": str(tmp_path / "ws"),
         "CLAUDE_CONFIG_DIR": str(tmp_path / "claude"),
         "TMPDIR": str(tmp_path / "tmp"),
+        **(extra_env or {}),
     }
     for d in ("home", "ws", "claude", "tmp"):
         (tmp_path / d).mkdir(exist_ok=True)
@@ -78,7 +80,7 @@ def test_tier_1_is_accepted_explicitly(tmp_path):
 
 
 def test_archive_leaves_transcripts_alone_without_the_flag(tmp_path):
-    t = session(tmp_path, "-p", "s1", OLD)
+    t = session(tmp_path, "-p", "s1", IDLE)
     r = run(tmp_path, "archive")
     assert r.returncode == 0, r.stderr
     assert t.exists()
@@ -86,7 +88,7 @@ def test_archive_leaves_transcripts_alone_without_the_flag(tmp_path):
 
 
 def test_archive_transcripts_compresses_idle_ones_losslessly(tmp_path):
-    t = session(tmp_path, "-p", "s1", OLD)
+    t = session(tmp_path, "-p", "s1", IDLE)
     original = t.read_bytes()
     r = run(tmp_path, "archive", "--transcripts")
     assert r.returncode == 0, r.stderr
@@ -107,7 +109,7 @@ def test_archive_transcripts_keeps_recent_sessions(tmp_path):
 
 
 def test_archive_transcripts_dry_run_changes_nothing(tmp_path):
-    t = session(tmp_path, "-p", "s1", OLD)
+    t = session(tmp_path, "-p", "s1", IDLE)
     r = run(tmp_path, "archive", "--transcripts", "--dry-run")
     assert r.returncode == 0, r.stderr
     assert t.exists()
@@ -115,8 +117,8 @@ def test_archive_transcripts_dry_run_changes_nothing(tmp_path):
 
 
 def test_archive_transcripts_keeps_a_session_whose_process_is_alive(tmp_path):
-    # Idle for 48h but still open in a running Claude process (here: this test's own pid).
-    t = session(tmp_path, "-p", "s1", OLD)
+    # Idle for 8 days but still open in a running Claude process (here: this test's own pid).
+    t = session(tmp_path, "-p", "s1", IDLE)
     reg = tmp_path / "claude" / "sessions"
     reg.mkdir()
     (reg / f"{os.getpid()}.json").write_text(
@@ -129,12 +131,12 @@ def test_archive_transcripts_keeps_a_session_whose_process_is_alive(tmp_path):
 
 
 def test_archive_transcripts_also_runs_when_subagents_are_archived(tmp_path):
-    t = session(tmp_path, "-p", "s1", OLD)
+    t = session(tmp_path, "-p", "s1", IDLE)
     sub = t.with_suffix("") / "subagents"
     sub.mkdir()
     (sub / "agent-a.jsonl").write_text('{"x":1}\n')
     for p in (sub / "agent-a.jsonl", sub, t.with_suffix("")):
-        os.utime(p, (OLD, OLD))
+        os.utime(p, (IDLE, IDLE))
     r = run(tmp_path, "archive", "--transcripts")
     assert r.returncode == 0, r.stderr
     assert not t.exists()
@@ -411,3 +413,83 @@ def test_tier_3_prunes_the_pnpm_store_after_removing_an_agent_worktree(tmp_path)
     assert "1 pnpm-linked node_modules" in out
     # The prune comes after the worktree purge that freed the packages.
     assert out.rindex("pnpm store prune") > out.index("Tier 3: leftover agent worktrees")
+
+
+def test_archive_transcripts_keeps_sessions_idle_less_than_a_week(tmp_path):
+    # Idle past the 24h active cutoff but within SESSION_IDLE_H (168h by default).
+    t = session(tmp_path, "-p", "s1", OLD)
+    r = run(tmp_path, "archive", "--transcripts")
+    assert r.returncode == 0, r.stderr
+    assert t.exists()
+    assert archives(tmp_path) == []
+
+
+def test_archive_transcripts_idle_cutoff_can_be_lowered(tmp_path):
+    t = session(tmp_path, "-p", "s1", OLD)
+    r = run(tmp_path, "archive", "--transcripts", extra_env={"SESSION_IDLE_H": "24"})
+    assert r.returncode == 0, r.stderr
+    assert not t.exists()
+    assert len(archives(tmp_path)) == 1
+
+
+
+def test_archive_rejects_a_non_numeric_idle_cutoff(tmp_path):
+    t = session(tmp_path, "-p", "s1", OLD)
+    r = run(tmp_path, "archive", "--transcripts", extra_env={"SESSION_IDLE_H": "1w"})
+    assert r.returncode == 2
+    assert "SESSION_IDLE_H must be a whole number" in r.stderr
+    assert t.exists()
+    assert archives(tmp_path) == []
+
+def stale_agent_worktree(tmp_path):
+    """A repo with one agent worktree that Tier 3 may remove."""
+    repo = tmp_path / "ws/repo"
+    repo.mkdir(parents=True)
+    git("init", "-q", "-b", "main", cwd=repo)
+    (repo / ".gitignore").write_text("node_modules/\n.venv/\n.claude/\n")
+    git("add", ".gitignore", cwd=repo)
+    git("commit", "-q", "-m", "init", cwd=repo)
+    wt = repo / ".claude/worktrees/agent-1"
+    git("worktree", "add", "-q", "-b", "agent-1", str(wt), cwd=repo)
+    index = repo / ".git/worktrees/agent-1/index"
+    os.utime(index, (OLD, OLD))
+    return wt
+
+
+def test_tier_4_dry_run_ignores_venvs_of_worktrees_tier_3_would_remove(tmp_path):
+    # A real run removes the worktree in Tier 3 first, so its venv no longer
+    # keeps the interpreter; the dry run must report the same outcome.
+    interp = uv_python(tmp_path)
+    wt = stale_agent_worktree(tmp_path)
+    make_venv(wt / ".venv", interp)
+    r = run(tmp_path, "--dry-run", "--no-sizes", "3", "4")
+    assert r.returncode == 0, r.stderr
+    assert f"would remove {wt}" in r.stdout
+    assert f"would remove {tmp_path / 'home/.local/share/uv/python'}" in r.stdout
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+def test_tier_4_failed_venv_purge_stops_before_uv_python(tmp_path):
+    # The uv check skips the venvs this run removes (PURGED_VENVS); that is only
+    # safe while a failed removal ends the run (set -e) before the check.
+    interp = uv_python(tmp_path)
+    v = venv(tmp_path, "idle", interp, OLD)
+    v.chmod(0o555)  # rm -rf cannot unlink pyvenv.cfg, so the venv survives
+    try:
+        r = run(tmp_path, "--no-sizes", "4")
+    finally:
+        v.chmod(0o755)
+    assert r.returncode != 0
+    assert (v / "pyvenv.cfg").exists()
+    assert (tmp_path / "home/.local/share/uv/python").exists()
+
+
+def test_tier_4_scans_a_symlinked_workspaces_root(tmp_path):
+    interp = uv_python(tmp_path)
+    real = tmp_path / "real-ws"
+    real.mkdir()
+    (tmp_path / "ws").symlink_to(real)
+    make_venv(real / "proj" / "env", interp)
+    r = run(tmp_path, "--dry-run", "--no-sizes", "4")
+    assert r.returncode == 0, r.stderr
+    assert f"keep    {tmp_path / 'home/.local/share/uv/python'}" in r.stdout
