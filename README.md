@@ -89,7 +89,8 @@ stamp's own text is never printed. A broken config prints one warning line; the 
 Existing machines keep their own `settings.json` (copied no-clobber), so the wiring above reaches
 only new installs; add the `SessionStart` entry by hand elsewhere.
 
-Tests: `uv run --no-project --with pytest pytest tests`.
+Tests: `uv run --no-project --with pytest pytest tests`. CI (`.github/workflows/tests.yml`) runs
+them, plus `shellcheck scripts/*.sh`, on pull requests into main and on pushes to main.
 
 ### Project scaffolding
 

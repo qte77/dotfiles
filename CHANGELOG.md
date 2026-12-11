@@ -11,6 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `.github/workflows/tests.yml`: runs `shellcheck scripts/*.sh` and pytest over `tests/` (pinned
+  pytest in a throwaway venv) on pull requests and pushes to main, read-only token, SHA-pinned
+  checkout, on `ubuntu-26.04` (pinned, so an image move cannot turn main red unnoticed;
+  `.github/actionlint.yaml` declares the label, which actionlint 1.7.12 predates). It is the
+  first CI job that runs the tests; until now they ran only locally
 - `.claude/hooks/due-check.py` (SessionStart: `startup`, `resume`, `clear`, `fork`): reminds about
   recurring tasks from `~/.claude/due-check.json` (name, project dir, interval in days, message of
   at most 500 characters), only in the matching project, using date stamps under
@@ -78,6 +83,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `scripts/disk-cleanup.sh archive` packs only sessions idle for `SESSION_IDLE_H` hours (default
+  168, 7 days; set the variable to change it), not the 24 h `ACTIVE_AGE_H` that marks repos and
+  artifacts in use, so a session paused for a few days keeps its subagent transcripts in place.
+  `archive` rejects a value that is not a whole number; other modes ignore the variable
 - `.claude/settings.json`: the blanket `Bash(mv:*)` ask rule is gone. The rm-guard hook already
   checks both `mv` operands: it asks for a target outside `/tmp`, `/home/vscode/wt` and
   `/home/vscode/cdpb` (and for every target in a repo), and denies a relative target. An `mv` the
@@ -118,6 +127,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `scripts/disk-cleanup.sh` Tier 4's check for users of `~/.local/share/uv/python`: a dry run of
+  Tiers 3 and 4 now skips the venvs of agent worktrees Tier 3 would remove, so it reports what a
+  real run does; the venv scan follows `WORKSPACES` or `HOME` when either is a symlink (`find -H`).
+  Documented as not checked: processes whose `/proc/PID/exe` cannot be read. A test pins that a
+  failed venv removal ends the run before the check
+- `scripts/disk-cleanup.sh` Tier 4 no longer deletes `~/.local/share/uv/python` while something
+  left after the run still resolves into it: a venv Tier 4 keeps, an agent worktree's `.venv`
+  (in a repo 1-3 levels deep), a uv tool, a link in `~/.local/bin`, any venv whose `pyvenv.cfg`
+  `home` points into it (up to 8 levels under WORKSPACES and HOME, so also venvs not named
+  `.venv`, which Tier 4 does not delete), or a running process. Venvs deeper than that, outside
+  both trees, or on another filesystem mounted inside them are not checked. When a check fails (an unreadable dir, a path that cannot be
+  resolved), the interpreters stay and the run says "check failed"
+- `scripts/disk-cleanup.sh` Tier 3 reports how many pnpm-linked `node_modules` it removes, also
+  inside removed agent worktrees, then runs `pnpm store prune`: their files are hardlinks into the store, so deleting them freed
+  nothing on its own. Skipped while pnpm runs; with `--defer` it says to prune once the deletes
+  finish
 - `.claude/hooks/rm-guard-test.sh` (review of #52, tracked in #51): run by a relative path, the cases after a `pushd`
   or `cd` ran a different hook or crashed; the hook path is now absolute. Two runs at once removed each other's
   fixture; each run now uses its own `mktemp -d /tmp/rmg-test.XXXXXX`. A crash now prints the hook's last stderr

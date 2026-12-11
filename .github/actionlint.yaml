@@ -1,0 +1,7 @@
+---
+# actionlint 1.7.12 (pinned in the shared lint-actions workflow) predates the GitHub-hosted
+# ubuntu-26.04 label that tests.yml pins. Declaring it here is how actionlint accepts a label
+# it does not know. Remove the entry once the pinned actionlint lists ubuntu-26.04 itself.
+self-hosted-runner:
+  labels:
+    - ubuntu-26.04
