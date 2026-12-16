@@ -338,3 +338,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `timeout` or `xargs`) passed the hook unseen; it is now checked as `rm`, `rmdir`, `mkdir` or `mv`. A command the
   parser cannot split now asks whenever it names one of them, not only when it starts with one. A `cwd` holding a
   NUL made the hook crash; it now counts as unknown. Cases added to `rm-guard-test.sh`; further gaps in #51.
+
+### Removed
+
+- `.claude/settings.json`: the PreToolUse entry that runs `rtk-rewrite.sh`. While the hook rewrote a
+  command, auto mode could refuse other tool calls in the same response. rtk stays installed; type
+  `rtk <command>` to use it. `install.sh` never overwrites an existing `settings.json`, so remove the
+  entry by hand where it was installed before. The script stays in `.claude/hooks/`, because such
+  installs still call it.
