@@ -10,10 +10,6 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/home/vscode/.claude/hooks/rtk-rewrite.sh"
-          },
-          {
-            "type": "command",
             "command": "python3 -I /home/vscode/.claude/hooks/rm-guard.py",
             "timeout": 30,
             "onFailure": "block"
