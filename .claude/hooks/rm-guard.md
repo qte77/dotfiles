@@ -247,5 +247,6 @@ Hidden commands and changed variables (2026-12-03, dotfiles#51):
 
 ## Open items (owner)
 
-- Review how allow answers from other PreToolUse hooks combine with this hook (separate decision).
+- Before another PreToolUse hook for Bash is added: review how its allow answers combine with this hook. The
+  `settings.json` here wires no other one; an older install may still run `rtk-rewrite.sh`.
 - Owner tests T2, T3, T5 from the design review (kept outside this repo).

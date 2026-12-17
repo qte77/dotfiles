@@ -341,8 +341,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
-- `.claude/settings.json`: the PreToolUse entry that runs `rtk-rewrite.sh`. While the hook rewrote a
-  command, auto mode could refuse other tool calls in the same response. rtk stays installed; type
-  `rtk <command>` to use it. `install.sh` never overwrites an existing `settings.json`, so remove the
-  entry by hand where it was installed before. The script stays in `.claude/hooks/`, because such
-  installs still call it.
+- `.claude/settings.json`: the PreToolUse entry that runs `rtk-rewrite.sh`. In our sessions, while
+  the hook rewrote a command, auto mode could refuse other tool calls in the same response. rtk stays
+  installed; type `rtk <command>` to use it. `install.sh` never overwrites an existing `settings.json`,
+  so remove the entry by hand where it was installed before. The script stays in `.claude/hooks/`,
+  because such installs still call it.

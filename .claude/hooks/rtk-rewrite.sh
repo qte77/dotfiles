@@ -3,6 +3,9 @@
 # RTK Claude Code hook — rewrites commands to use rtk for token savings.
 # Requires: rtk >= 0.23.0, jq
 #
+# Not wired in this repo's settings.json since 2026-12-16 (see CHANGELOG.md).
+# Kept because older installs still call it.
+#
 # This is a thin delegating hook: all rewrite logic lives in `rtk rewrite`,
 # which is the single source of truth (src/discover/registry.rs).
 # To add or change rewrite rules, edit the Rust registry — not this file.
