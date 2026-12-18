@@ -619,3 +619,15 @@ def test_tier_3_skips_the_claude_dir_when_the_tree_root_is_a_link_with_a_slash(t
     assert r.returncode == 0, r.stderr
     assert kept.exists()
     assert not gone.exists()
+
+
+def test_tier_1_keeps_the_codeburn_cache(tmp_path):
+    cache = tmp_path / "home/.cache/codeburn"
+    cache.mkdir(parents=True)
+    (cache / "daily.json").write_text("{}")
+    pip = tmp_path / "home/.cache/pip"
+    pip.mkdir()
+    r = run(tmp_path, "--no-sizes", "1", path=stub_tools(tmp_path)[0])
+    assert r.returncode == 0, r.stderr
+    assert (cache / "daily.json").exists()
+    assert not pip.exists()

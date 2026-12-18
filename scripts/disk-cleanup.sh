@@ -1199,7 +1199,6 @@ purge)
   purge_path "${HOME_DIR}/.cache/pip"
   purge_path "${HOME_DIR}/.cache/pip-audit"
   purge_path "${HOME_DIR}/.cache/node-gyp"
-  purge_path "${HOME_DIR}/.cache/codeburn"
   purge_path "${HOME_DIR}/.cache/typescript"
   purge_path "${HOME_DIR}/.cache/puppeteer"
   purge_path "${HOME_DIR}/.cache/yarn"
