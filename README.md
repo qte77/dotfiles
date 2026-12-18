@@ -9,6 +9,7 @@ Dev environment configs for Codespaces and devcontainers.
 | `.claude/` | `~/.claude/` | Codespace: copy to `/workspaces/.claude-files/`, symlink `~/.claude` → there. Otherwise: copy `.claude.json`/`settings.json` as defaults (no-clobber), symlink `hooks/`. |
 | `.config/Code/User/settings.json` | VS Code user settings | symlink |
 | `.config/Code/User/keybindings.json` | VS Code keybindings | symlink |
+| `.config/workspaces/settings.json` | `/workspaces/.vscode/settings.json` | copy, only if no file is there; see below |
 | `.config/rtk/config.toml` | RTK CLI config | symlink |
 | `.config/editorconfig` | `~/.editorconfig` | symlink |
 | `.config/gitmessage` | `~/.gitmessage` | symlink |
@@ -56,6 +57,19 @@ in the script) into the user site of uv's managed Python 3.13 with `uv pip insta
   Codespace (none in polyforge does), and that the plugin then skips its own venv. The hook
   behaviour above was read from plugin version 2.0.21; the first Codespace rebuild with these
   dotfiles is the live check.
+
+### VS Code settings for `/workspaces`
+
+A VS Code window opened on `/workspaces` sees every repo at once. The settings keep it from watching
+or searching generated trees (`node_modules`, virtual environments, caches, `.git/objects`) and
+Claude session data. Less disk load is the expected benefit; it has not been measured.
+
+- Search in that window skips the excluded folders and does not follow symlinks.
+- The Explorer may not refresh on its own when files in an unwatched folder change.
+- npm scripts are no longer detected as tasks.
+- They apply only to a window opened on `/workspaces` itself, not on a single repo.
+- An existing file is kept, so a later change here does not reach it; delete the file and run
+  `install.sh` again to get the new version.
 
 ### SessionStart due-check
 

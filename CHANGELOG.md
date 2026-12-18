@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `.config/workspaces/settings.json`: VS Code settings for a window opened on `/workspaces`, with
+  file-watcher and search excludes for generated trees and session data. `install.sh` copies them to
+  `/workspaces/.vscode/settings.json` only if no file is there. See README "VS Code settings for
+  `/workspaces`"
 - `.github/workflows/tests.yml`: runs `shellcheck scripts/*.sh` and pytest over `tests/` (pinned
   pytest in a throwaway venv) on pull requests and pushes to main, read-only token, SHA-pinned
   checkout, on `ubuntu-26.04` (pinned, so an image move cannot turn main red unnoticed;
