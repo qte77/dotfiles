@@ -603,6 +603,22 @@ def test_tiers_3_and_4_skip_a_claude_dir_inside_the_scanned_tree(tmp_path, linke
     assert (tmp_path / "home/.local/share/uv/python").exists()
 
 
+@pytest.mark.parametrize("name", ["data[1]", "a\\b", "c*d", "e?f"])
+def test_tier_3_takes_glob_characters_in_the_claude_dir_literally(tmp_path, name):
+    ws = tmp_path / "ws"
+    kept = stale_node_modules(ws / name / "backup")
+    # Siblings the unescaped name would match as a pattern.
+    gone = [stale_node_modules(ws / sibling) for sibling in ("data1", "ab", "cxd", "exf")]
+    r = run(
+        tmp_path, "--no-sizes", "3",
+        path=stub_tools(tmp_path)[0],
+        extra_env={"CLAUDE_CONFIG_DIR": str(ws / name)},
+    )
+    assert r.returncode == 0, r.stderr
+    assert kept.exists()
+    assert not any(g.exists() for g in gone)
+
+
 def test_tier_3_skips_the_claude_dir_when_the_tree_root_is_a_link_with_a_slash(tmp_path):
     real = tmp_path / "real-ws"
     kept = stale_node_modules(real / "claude-data" / "backup")

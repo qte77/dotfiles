@@ -611,6 +611,9 @@ claude_dir_in_tree() {
 find_artifacts() {
   local name_expr=() skip=() claude n
   claude=$(claude_dir_in_tree)
+  # -path takes a glob: escape its special characters (the backslash first) so
+  # the name matches literally.
+  for n in "\\" '*' '?' '['; do claude=${claude//"$n"/"\\$n"}; done
   [[ -n "$claude" ]] && skip=( -o -path "$claude" )
   for n in "${ARTIFACT_NAMES[@]}"; do name_expr+=( -o -name "$n" ); done
   name_expr=( "${name_expr[@]:1}" )   # drop the leading -o
