@@ -11,9 +11,11 @@ REPO = pathlib.Path(__file__).resolve().parent.parent
 SOURCE = REPO / ".config" / "workspaces" / "settings.json"
 
 
-def install(tmp_path, workspaces):
+def install(tmp_path, workspaces, bashrc=None):
     home = tmp_path / "home"
     home.mkdir()
+    if bashrc is not None:
+        (home / ".bashrc").write_text(bashrc)
     env = {
         "PATH": "/usr/bin:/bin",
         "HOME": str(home),
@@ -47,6 +49,7 @@ def test_an_existing_file_is_kept(tmp_path):
     r = install(tmp_path, ws)
     assert r.returncode == 0, r.stderr
     assert target.read_text() == '{"mine": true}\n'
+    assert "VS Code settings" not in r.stderr
 
 
 def test_no_workspaces_directory_is_created(tmp_path):
@@ -54,3 +57,16 @@ def test_no_workspaces_directory_is_created(tmp_path):
     r = install(tmp_path, ws)
     assert r.returncode == 0, r.stderr
     assert not ws.exists()
+
+
+def test_a_blocked_vscode_folder_only_warns(tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / ".vscode").write_text("in the way\n")
+    rc = tmp_path / "home" / ".bashrc"
+    r = install(tmp_path, ws, bashrc="")
+    assert r.returncode == 0, r.stderr
+    assert "warning: VS Code settings not copied" in r.stderr
+    # The steps after the copy still ran.
+    assert "disk-cleanup.sh repair" in rc.read_text()
+    assert "Dotfiles installed from" in r.stdout
