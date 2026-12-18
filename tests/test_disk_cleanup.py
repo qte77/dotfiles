@@ -5,6 +5,7 @@ Every run is sandboxed: HOME, WORKSPACES and CLAUDE_CONFIG_DIR point into tmp_pa
 
 import os
 import pathlib
+import shutil
 import subprocess
 import time
 
@@ -499,3 +500,71 @@ def test_tier_4_scans_a_symlinked_workspaces_root(tmp_path):
     r = run(tmp_path, "--dry-run", "--no-sizes", "4")
     assert r.returncode == 0, r.stderr
     assert f"keep    {tmp_path / 'home/.local/share/uv/python'}" in r.stdout
+
+
+def with_subagents(transcript, age):
+    """Give the session of `transcript` one subagent transcript last written at `age`."""
+    d = transcript.with_suffix("")
+    sub = d / "subagents"
+    sub.mkdir()
+    (sub / "agent-a.jsonl").write_text('{"x":1}\n')
+    for p in (sub / "agent-a.jsonl", sub, d):
+        os.utime(p, (age, age))
+    return sub
+
+
+def register_live(tmp_path, sid):
+    """Register `sid` as open in a running Claude process (here: this test's own pid)."""
+    reg = tmp_path / "claude" / "sessions"
+    reg.mkdir(exist_ok=True)
+    (reg / f"{os.getpid()}.json").write_text(
+        f'{{"pid":{os.getpid()},"sessionId":"{sid}","cwd":"/x"}}'
+    )
+
+
+def subagent_archives(tmp_path):
+    return sorted((tmp_path / "ws/.claude-archive/subagents").rglob("*.zst"))
+
+
+@pytest.mark.parametrize("cutoff", [None, "0"])
+def test_archive_subagents_keeps_a_session_whose_process_is_alive(tmp_path, cutoff):
+    live = with_subagents(session(tmp_path, "-p", "live", IDLE), IDLE)
+    ended = with_subagents(session(tmp_path, "-p", "ended", IDLE), IDLE)
+    register_live(tmp_path, "live")
+    env = {"SESSION_IDLE_H": cutoff} if cutoff else {}
+    r = run(tmp_path, "archive", extra_env=env)
+    assert r.returncode == 0, r.stderr
+    assert (live / "agent-a.jsonl").exists()
+    assert not ended.exists()
+    [a] = subagent_archives(tmp_path)
+    assert a.name.startswith("ended.")
+    assert "1 active kept" in r.stdout
+
+
+def test_archive_subagents_dry_run_leaves_out_a_session_whose_process_is_alive(tmp_path):
+    with_subagents(session(tmp_path, "-p", "live", IDLE), IDLE)
+    register_live(tmp_path, "live")
+    r = run(tmp_path, "archive", "--dry-run")
+    assert r.returncode == 0, r.stderr
+    assert "would archive" not in r.stdout
+
+
+def test_archive_subagents_keeps_a_session_resumed_while_packing(tmp_path):
+    # The session registers as live only once zstd runs, after the first check.
+    sub = with_subagents(session(tmp_path, "-p", "s1", IDLE), IDLE)
+    reg = tmp_path / "claude" / "sessions"
+    reg.mkdir()
+    entry = f'{{"pid":{os.getpid()},"sessionId":"s1"}}'
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    stub = bindir / "zstd"
+    stub.write_text(
+        f"#!/bin/sh\nprintf '%s' '{entry}' > '{reg}/1.json'\n"
+        f'exec {shutil.which("zstd")} "$@"\n'
+    )
+    stub.chmod(0o755)
+    r = run(tmp_path, "archive", path=bindir)
+    assert r.returncode == 0, r.stderr
+    assert (reg / "1.json").exists()
+    assert (sub / "agent-a.jsonl").exists()
+    assert subagent_archives(tmp_path) == []

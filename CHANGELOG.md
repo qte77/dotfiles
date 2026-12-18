@@ -127,6 +127,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `scripts/disk-cleanup.sh archive`: a session that is still open in a running Claude process keeps
+  its subagent transcripts, however long it has been idle, and one resumed while it is being packed
+  keeps them too. Only `--transcripts` checked for a running process before
 - `scripts/disk-cleanup.sh` Tier 4's check for users of `~/.local/share/uv/python`: a dry run of
   Tiers 3 and 4 now skips the venvs of agent worktrees Tier 3 would remove, so it reports what a
   real run does; the venv scan follows `WORKSPACES` or `HOME` when either is a symlink (`find -H`).

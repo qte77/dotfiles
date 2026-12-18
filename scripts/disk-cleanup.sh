@@ -13,8 +13,9 @@
 #   home      dirs of 100MB or more under HOME with their last write, so unused
 #             tool installs show up (read-only; deleting them is your call)
 #   archive   pack the subagent transcripts of sessions idle for SESSION_IDLE_H
-#             into one .tar.zst each, verify, then delete the originals
-#             (lossless). Restore one: tar -C <session dir> -I zstd -xf <archive>
+#             and not open in a running Claude process into one .tar.zst each,
+#             verify, then delete the originals (lossless).
+#             Restore one: tar -C <session dir> -I zstd -xf <archive>
 #             With --transcripts it also compresses idle main transcripts.
 #             Restore one: zstd -d <archive> -o <projects>/<project>/<id>.jsonl
 #             (no -f: never overwrite a transcript that exists again)
@@ -886,8 +887,8 @@ archive_session() {
   n_disk=$(find "$sess/subagents" -type f | wc -l)
   (( n_disk )) || return 3   # empty folder: nothing to gain
   # Reason: tar -d only checks what is IN the archive; the file counts (taken
-  # again just before rm) and the second idle check catch a file a resumed
-  # session added after packing, which would otherwise be deleted unarchived.
+  # again just before rm) and the second idle and live checks catch a session
+  # resumed after packing, whose new files would otherwise be deleted unarchived.
   # Mode set before any data is written; tar keeps it when it truncates the file.
   if install -m 600 /dev/null "$dest.part" \
      && tar -C "$sess" -I 'zstd -10 -T0 -q' -cf "$dest.part" subagents \
@@ -895,7 +896,7 @@ archive_session() {
      && n_tar=$(tar -I 'zstd -q' -tf "$dest.part" | grep -cv '/$') \
      && (( n_tar == n_disk )) \
      && [[ $(find "$sess/subagents" -type f | wc -l) == "$n_disk" ]] \
-     && session_idle "$sess" \
+     && session_idle "$sess" && ! session_live "$id" \
      && mv -- "$dest.part" "$dest"; then
     rm -rf -- "$sess/subagents"
     printf '  archived %7dKB -> %6dKB  %s/%s\n' "$kib" $(( $(stat -c %s -- "$dest") / 1024 )) "$proj" "$id"
@@ -906,14 +907,35 @@ archive_session() {
   fi
 }
 
+# Reason: idle alone is not enough. A session left open for days writes nothing,
+# yet its next turn still needs its subagent history, and would start a new main
+# transcript holding only that turn.
+live_session_ids() {
+  local f j pid sid
+  for f in "${CLAUDE_DIR}"/sessions/*.json; do
+    [[ -f "$f" ]] || continue
+    j=$(<"$f") || continue
+    [[ "$j" =~ \"pid\":[[:space:]]*([0-9]+) ]] || continue; pid="${BASH_REMATCH[1]}"
+    [[ "$j" =~ \"sessionId\":[[:space:]]*\"([^\"]+)\" ]] || continue; sid="${BASH_REMATCH[1]}"
+    [[ -d "/proc/$pid" ]] && printf '%s\n' "$sid"
+  done
+  return 0
+}
+
+# $1=session id -> true when a running Claude process has it open right now.
+session_live() { [[ $'\n'$(live_session_ids)$'\n' == *$'\n'"$1"$'\n'* ]]; }
+
 archive_subagents() {
-  local sa sess n_done=0 n_kept=0 n_failed=0 rc
+  local sa sess live n_done=0 n_kept=0 n_failed=0 rc
+  live=$'\n'$(live_session_ids)$'\n'
   # Reason: the free-space check runs df on this dir, which fails until it exists.
   (( DRY_RUN )) || mkdir -p -- "$ARCHIVE_DIR"
   for sa in "${CLAUDE_DIR}"/projects/*/*/subagents; do
     [[ -d "$sa" ]] || continue
     sess=$(dirname -- "$sa")
-    if ! session_idle "$sess"; then n_kept=$(( n_kept + 1 )); continue; fi
+    if [[ "$live" == *$'\n'"${sess##*/}"$'\n'* ]] || ! session_idle "$sess"; then
+      n_kept=$(( n_kept + 1 )); continue
+    fi
     rc=0; archive_session "$sess" || rc=$?
     case "$rc" in
       0) n_done=$(( n_done + 1 )) ;;
@@ -934,20 +956,6 @@ archive_subagents() {
 # renamed aside, so a resumed session writes a new file instead of appending to
 # the one being archived; it is deleted only after the archive decompresses
 # byte-identical to it.
-# Reason: idle alone is not enough. A session left open for days writes nothing,
-# yet its next turn would start a new transcript holding only that turn.
-live_session_ids() {
-  local f j pid sid
-  for f in "${CLAUDE_DIR}"/sessions/*.json; do
-    [[ -f "$f" ]] || continue
-    j=$(<"$f") || continue
-    [[ "$j" =~ \"pid\":[[:space:]]*([0-9]+) ]] || continue; pid="${BASH_REMATCH[1]}"
-    [[ "$j" =~ \"sessionId\":[[:space:]]*\"([^\"]+)\" ]] || continue; sid="${BASH_REMATCH[1]}"
-    [[ -d "/proc/$pid" ]] && printf '%s\n' "$sid"
-  done
-  return 0
-}
-
 archive_transcripts() {
   local t aside sess sid proj dest size mt a avail open_files live p
   local n_done=0 n_kept=0 n_failed=0 in_b=0 out_b=0
