@@ -14,7 +14,8 @@
 #             tool installs show up (read-only; deleting them is your call)
 #   archive   pack the subagent transcripts of sessions idle for SESSION_IDLE_H
 #             and not open in a running Claude process into one .tar.zst each,
-#             verify, then delete the originals (lossless).
+#             verify, then delete the originals (lossless). While a running
+#             process has an unreadable session record, nothing is packed.
 #             Restore one: tar -C <session dir> -I zstd -xf <archive>
 #             With --transcripts it also compresses idle main transcripts.
 #             Restore one: zstd -d <archive> -o <projects>/<project>/<id>.jsonl
@@ -41,7 +42,8 @@
 #        process uses them, or when that check fails
 #   all  2 3 4
 #   Repos in use (live process, or changed within ACTIVE_AGE_H) are skipped.
-#   Tiers 3 and 4 also leave Claude Code's config dir alone, backups included.
+#   Build artifacts and venvs inside Claude Code's config dir also stay,
+#   backups included; a leftover agent worktree of a repo in there can still go.
 #
 # Flags
 #   -n, --dry-run  show what would go, change nothing (sizes each path)
@@ -931,30 +933,54 @@ archive_session() {
 # Reason: idle alone is not enough. A session left open for days writes nothing,
 # yet its next turn still needs its subagent history, and would start a new main
 # transcript holding only that turn.
+# Prints one session id per line, or "?<file>" for a record without a readable
+# pid and session id whose process, named by the file, is running.
 live_session_ids() {
   local f j pid sid
   for f in "${CLAUDE_DIR}"/sessions/*.json; do
     [[ -f "$f" ]] || continue
-    j=$(<"$f") || continue
-    [[ "$j" =~ \"pid\":[[:space:]]*([0-9]+) ]] || continue; pid="${BASH_REMATCH[1]}"
-    [[ "$j" =~ \"sessionId\":[[:space:]]*\"([^\"]+)\" ]] || continue; sid="${BASH_REMATCH[1]}"
+    j=$(<"$f") || j=''
+    if [[ "$j" =~ \"pid\":[[:space:]]*([0-9]+) ]] && pid="${BASH_REMATCH[1]}" \
+       && [[ "$j" =~ \"sessionId\":[[:space:]]*\"([^\"]+)\" ]]; then
+      sid="${BASH_REMATCH[1]}"
+    else
+      pid="${f##*/}"; pid="${pid%.json}"; sid="?$f"
+      [[ "$pid" =~ ^[0-9]+$ ]] || continue
+    fi
     [[ -d "/proc/$pid" ]] && printf '%s\n' "$sid"
   done
   return 0
 }
 
-# $1=session id -> true when a running Claude process has it open right now.
-session_live() { [[ $'\n'$(live_session_ids)$'\n' == *$'\n'"$1"$'\n'* ]]; }
+# $1=output of live_session_ids, $2=session id -> true when that session may be
+# open. Reason: a write that failed, likely on a full disk, leaves a record that
+# does not say which session its process has open, so it could be any of them.
+listed_live() {
+  [[ $'\n'"$1" == *$'\n?'* || $'\n'"$1"$'\n' == *$'\n'"$2"$'\n'* ]]
+}
+
+# $1=session id -> true when a running Claude process may have it open right now.
+session_live() { listed_live "$(live_session_ids)" "$1"; }
+
+# $1=output of live_session_ids
+report_broken_records() {
+  local l
+  while IFS= read -r l; do
+    [[ "$l" == '?'* ]] || continue
+    printf '  keep    %s is unreadable and its process is running: every session is kept\n' "${l#?}"
+  done <<< "$1"
+}
 
 archive_subagents() {
   local sa sess live n_done=0 n_kept=0 n_failed=0 rc
-  live=$'\n'$(live_session_ids)$'\n'
+  live=$(live_session_ids)
+  report_broken_records "$live"
   # Reason: the free-space check runs df on this dir, which fails until it exists.
   (( DRY_RUN )) || mkdir -p -- "$ARCHIVE_DIR"
   for sa in "${CLAUDE_DIR}"/projects/*/*/subagents; do
     [[ -d "$sa" ]] || continue
     sess=$(dirname -- "$sa")
-    if [[ "$live" == *$'\n'"${sess##*/}"$'\n'* ]] || ! session_idle "$sess"; then
+    if listed_live "$live" "${sess##*/}" || ! session_idle "$sess"; then
       n_kept=$(( n_kept + 1 )); continue
     fi
     rc=0; archive_session "$sess" || rc=$?
@@ -981,13 +1007,14 @@ archive_transcripts() {
   local t aside sess sid proj dest size mt a avail open_files live p
   local n_done=0 n_kept=0 n_failed=0 in_b=0 out_b=0
   open_files=$'\n'$(for p in /proc/[0-9]*/fd/*; do readlink -- "$p" 2>/dev/null || true; done)$'\n'
-  live=$'\n'$(live_session_ids)$'\n'
+  live=$(live_session_ids)
+  report_broken_records "$live"
   (( DRY_RUN )) || mkdir -p -- "$ARCHIVE_DIR"
   for t in "${CLAUDE_DIR}"/projects/*/*.jsonl; do
     [[ -f "$t" ]] || continue
     sess="${t%.jsonl}"; sid=$(basename -- "$sess")
     # fd links are resolved paths; CLAUDE_DIR may reach the file through a link.
-    if ! session_idle "$sess" || [[ "$live" == *$'\n'"$sid"$'\n'* ]] \
+    if ! session_idle "$sess" || listed_live "$live" "$sid" \
        || [[ "$open_files" == *$'\n'"$(readlink -f -- "$t")"$'\n'* ]]; then
       n_kept=$(( n_kept + 1 )); continue
     fi

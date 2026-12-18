@@ -549,23 +549,63 @@ def test_archive_subagents_dry_run_leaves_out_a_session_whose_process_is_alive(t
     assert "would archive" not in r.stdout
 
 
-def test_archive_subagents_keeps_a_session_resumed_while_packing(tmp_path):
+# What a failed or half-finished write leaves behind, e.g. on a full disk.
+BROKEN_RECORDS = ["", '{"pid":1', '{"pid":1,"sess', '{"pid":1,"sessionId":"s', '{"sessionId":"x"}']
+
+
+@pytest.mark.parametrize("record", BROKEN_RECORDS)
+@pytest.mark.parametrize("flags", [[], ["--dry-run"]])
+def test_archive_keeps_everything_while_a_running_process_has_a_broken_record(
+    tmp_path, record, flags
+):
+    t = session(tmp_path, "-p", "s1", IDLE)
+    sub = with_subagents(t, IDLE)
+    reg = tmp_path / "claude" / "sessions"
+    reg.mkdir()
+    (reg / f"{os.getpid()}.json").write_text(record)
+    r = run(tmp_path, "archive", "--transcripts", *flags)
+    assert r.returncode == 0, r.stderr
+    assert t.exists()
+    assert (sub / "agent-a.jsonl").exists()
+    assert archives(tmp_path) == subagent_archives(tmp_path) == []
+    assert "would" not in r.stdout
+    assert f"sessions/{os.getpid()}.json" in r.stdout
+    assert "every session is kept" in r.stdout
+
+
+def test_archive_ignores_a_broken_record_of_an_ended_process(tmp_path):
+    sub = with_subagents(session(tmp_path, "-p", "s1", IDLE), IDLE)
+    ended = subprocess.Popen(["true"])
+    ended.wait()
+    reg = tmp_path / "claude" / "sessions"
+    reg.mkdir()
+    (reg / f"{ended.pid}.json").write_text("")
+    (reg / "notes.json").write_text("")
+    r = run(tmp_path, "archive")
+    assert r.returncode == 0, r.stderr
+    assert not sub.exists()
+    assert "every session is kept" not in r.stdout
+
+
+@pytest.mark.parametrize("broken", [False, True])
+def test_archive_subagents_keeps_a_session_resumed_while_packing(tmp_path, broken):
     # The session registers as live only once zstd runs, after the first check.
     sub = with_subagents(session(tmp_path, "-p", "s1", IDLE), IDLE)
     reg = tmp_path / "claude" / "sessions"
     reg.mkdir()
-    entry = f'{{"pid":{os.getpid()},"sessionId":"s1"}}'
+    record = reg / f"{os.getpid()}.json"
+    entry = "" if broken else f'{{"pid":{os.getpid()},"sessionId":"s1"}}'
     bindir = tmp_path / "bin"
     bindir.mkdir()
     stub = bindir / "zstd"
     stub.write_text(
-        f"#!/bin/sh\nprintf '%s' '{entry}' > '{reg}/1.json'\n"
+        f"#!/bin/sh\nprintf '%s' '{entry}' > '{record}'\n"
         f'exec {shutil.which("zstd")} "$@"\n'
     )
     stub.chmod(0o755)
     r = run(tmp_path, "archive", path=bindir)
     assert r.returncode == 0, r.stderr
-    assert (reg / "1.json").exists()
+    assert record.exists()
     assert (sub / "agent-a.jsonl").exists()
     assert subagent_archives(tmp_path) == []
 
