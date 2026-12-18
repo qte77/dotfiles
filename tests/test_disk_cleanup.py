@@ -5,6 +5,7 @@ Every run is sandboxed: HOME, WORKSPACES and CLAUDE_CONFIG_DIR point into tmp_pa
 
 import os
 import pathlib
+import shutil
 import subprocess
 import time
 
@@ -499,3 +500,199 @@ def test_tier_4_scans_a_symlinked_workspaces_root(tmp_path):
     r = run(tmp_path, "--dry-run", "--no-sizes", "4")
     assert r.returncode == 0, r.stderr
     assert f"keep    {tmp_path / 'home/.local/share/uv/python'}" in r.stdout
+
+
+def with_subagents(transcript, age):
+    """Give the session of `transcript` one subagent transcript last written at `age`."""
+    d = transcript.with_suffix("")
+    sub = d / "subagents"
+    sub.mkdir()
+    (sub / "agent-a.jsonl").write_text('{"x":1}\n')
+    for p in (sub / "agent-a.jsonl", sub, d):
+        os.utime(p, (age, age))
+    return sub
+
+
+def register_live(tmp_path, sid):
+    """Register `sid` as open in a running Claude process (here: this test's own pid)."""
+    reg = tmp_path / "claude" / "sessions"
+    reg.mkdir(exist_ok=True)
+    (reg / f"{os.getpid()}.json").write_text(
+        f'{{"pid":{os.getpid()},"sessionId":"{sid}","cwd":"/x"}}'
+    )
+
+
+def subagent_archives(tmp_path):
+    return sorted((tmp_path / "ws/.claude-archive/subagents").rglob("*.zst"))
+
+
+@pytest.mark.parametrize("cutoff", [None, "0"])
+def test_archive_subagents_keeps_a_session_whose_process_is_alive(tmp_path, cutoff):
+    live = with_subagents(session(tmp_path, "-p", "live", IDLE), IDLE)
+    ended = with_subagents(session(tmp_path, "-p", "ended", IDLE), IDLE)
+    register_live(tmp_path, "live")
+    env = {"SESSION_IDLE_H": cutoff} if cutoff else {}
+    r = run(tmp_path, "archive", extra_env=env)
+    assert r.returncode == 0, r.stderr
+    assert (live / "agent-a.jsonl").exists()
+    assert not ended.exists()
+    [a] = subagent_archives(tmp_path)
+    assert a.name.startswith("ended.")
+    assert "1 active kept" in r.stdout
+
+
+def test_archive_subagents_dry_run_leaves_out_a_session_whose_process_is_alive(tmp_path):
+    with_subagents(session(tmp_path, "-p", "live", IDLE), IDLE)
+    register_live(tmp_path, "live")
+    r = run(tmp_path, "archive", "--dry-run")
+    assert r.returncode == 0, r.stderr
+    assert "would archive" not in r.stdout
+
+
+# What a failed or half-finished write leaves behind, e.g. on a full disk.
+BROKEN_RECORDS = ["", '{"pid":1', '{"pid":1,"sess', '{"pid":1,"sessionId":"s', '{"sessionId":"x"}']
+
+
+@pytest.mark.parametrize("record", BROKEN_RECORDS)
+@pytest.mark.parametrize("flags", [[], ["--dry-run"]])
+def test_archive_keeps_everything_while_a_running_process_has_a_broken_record(
+    tmp_path, record, flags
+):
+    t = session(tmp_path, "-p", "s1", IDLE)
+    sub = with_subagents(t, IDLE)
+    reg = tmp_path / "claude" / "sessions"
+    reg.mkdir()
+    (reg / f"{os.getpid()}.json").write_text(record)
+    r = run(tmp_path, "archive", "--transcripts", *flags)
+    assert r.returncode == 0, r.stderr
+    assert t.exists()
+    assert (sub / "agent-a.jsonl").exists()
+    assert archives(tmp_path) == subagent_archives(tmp_path) == []
+    assert "would" not in r.stdout
+    assert f"sessions/{os.getpid()}.json" in r.stdout
+    assert "every session is kept" in r.stdout
+
+
+def test_archive_ignores_a_broken_record_of_an_ended_process(tmp_path):
+    sub = with_subagents(session(tmp_path, "-p", "s1", IDLE), IDLE)
+    ended = subprocess.Popen(["true"])
+    ended.wait()
+    reg = tmp_path / "claude" / "sessions"
+    reg.mkdir()
+    (reg / f"{ended.pid}.json").write_text("")
+    (reg / "notes.json").write_text("")
+    r = run(tmp_path, "archive")
+    assert r.returncode == 0, r.stderr
+    assert not sub.exists()
+    assert "every session is kept" not in r.stdout
+
+
+@pytest.mark.parametrize("broken", [False, True])
+def test_archive_subagents_keeps_a_session_resumed_while_packing(tmp_path, broken):
+    # The session registers as live only once zstd runs, after the first check.
+    sub = with_subagents(session(tmp_path, "-p", "s1", IDLE), IDLE)
+    reg = tmp_path / "claude" / "sessions"
+    reg.mkdir()
+    record = reg / f"{os.getpid()}.json"
+    entry = "" if broken else f'{{"pid":{os.getpid()},"sessionId":"s1"}}'
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    stub = bindir / "zstd"
+    stub.write_text(
+        f"#!/bin/sh\nprintf '%s' '{entry}' > '{record}'\n"
+        f'exec {shutil.which("zstd")} "$@"\n'
+    )
+    stub.chmod(0o755)
+    r = run(tmp_path, "archive", path=bindir)
+    assert r.returncode == 0, r.stderr
+    assert record.exists()
+    assert (sub / "agent-a.jsonl").exists()
+    assert subagent_archives(tmp_path) == []
+
+
+def stale_node_modules(parent):
+    nm = parent / "node_modules"
+    nm.mkdir(parents=True)
+    os.utime(nm, (OLD, OLD))
+    return nm
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_tiers_3_and_4_skip_a_claude_dir_inside_the_scanned_tree(tmp_path, linked):
+    interp = uv_python(tmp_path)
+    claude = tmp_path / "ws" / "claude-data"
+    kept_nm = stale_node_modules(claude / "backup" / "proj")
+    kept_venv = claude / "backup" / "proj" / ".venv"
+    make_venv(kept_venv, interp)
+    os.utime(kept_venv, (OLD, OLD))
+    gone = stale_node_modules(tmp_path / "ws" / "other")
+    configured = claude
+    if linked:
+        configured = tmp_path / "claude-link"
+        configured.symlink_to(claude)
+    r = run(
+        tmp_path, "--no-sizes", "3", "4",
+        path=stub_tools(tmp_path)[0],
+        extra_env={"CLAUDE_CONFIG_DIR": str(configured)},
+    )
+    assert r.returncode == 0, r.stderr
+    assert kept_nm.exists()
+    assert kept_venv.exists()
+    assert not gone.exists()
+    # The skipped venv still counts as a user of the uv interpreters.
+    assert (tmp_path / "home/.local/share/uv/python").exists()
+
+
+@pytest.mark.parametrize("name", ["data[1]", "a\\b", "c*d", "e?f"])
+def test_tier_3_takes_glob_characters_in_the_claude_dir_literally(tmp_path, name):
+    ws = tmp_path / "ws"
+    kept = stale_node_modules(ws / name / "backup")
+    # Siblings the unescaped name would match as a pattern.
+    gone = [stale_node_modules(ws / sibling) for sibling in ("data1", "ab", "cxd", "exf")]
+    r = run(
+        tmp_path, "--no-sizes", "3",
+        path=stub_tools(tmp_path)[0],
+        extra_env={"CLAUDE_CONFIG_DIR": str(ws / name)},
+    )
+    assert r.returncode == 0, r.stderr
+    assert kept.exists()
+    assert not any(g.exists() for g in gone)
+
+
+def test_tier_3_skips_the_claude_dir_when_the_tree_root_is_a_link_with_a_slash(tmp_path):
+    real = tmp_path / "real-ws"
+    kept = stale_node_modules(real / "claude-data" / "backup")
+    gone = stale_node_modules(real / "other")
+    (tmp_path / "ws").symlink_to(real)
+    r = run(
+        tmp_path, "--no-sizes", "3",
+        path=stub_tools(tmp_path)[0],
+        extra_env={
+            "WORKSPACES": f"{tmp_path / 'ws'}/",
+            "CLAUDE_CONFIG_DIR": str(real / "claude-data"),
+        },
+    )
+    assert r.returncode == 0, r.stderr
+    assert kept.exists()
+    assert not gone.exists()
+
+
+def test_tier_1_keeps_the_codeburn_cache(tmp_path):
+    cache = tmp_path / "home/.cache/codeburn"
+    cache.mkdir(parents=True)
+    (cache / "daily.json").write_text("{}")
+    pip = tmp_path / "home/.cache/pip"
+    pip.mkdir()
+    r = run(tmp_path, "--no-sizes", "1", path=stub_tools(tmp_path)[0])
+    assert r.returncode == 0, r.stderr
+    assert (cache / "daily.json").exists()
+    assert not pip.exists()
+
+
+def test_help_lists_every_environment_variable(tmp_path):
+    r = run(tmp_path, "--help")
+    assert r.returncode == 0, r.stderr
+    for name in (
+        "WORKSPACES", "OFFLOAD_ROOT", "ARCHIVE_DIR", "SESSION_IDLE_H", "CLAUDE_CONFIG_DIR",
+    ):
+        assert f"{name}=<" in r.stdout

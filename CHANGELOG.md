@@ -127,6 +127,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `scripts/disk-cleanup.sh --help` lists `SESSION_IDLE_H` and `CLAUDE_CONFIG_DIR` with the other
+  environment variables
+- `scripts/disk-cleanup.sh` Tier 1 no longer deletes `~/.cache/codeburn`, also not while codeburn runs
+- `scripts/disk-cleanup.sh`: the build artifact and venv scan of Tiers 3 and 4 skips Claude Code's
+  config dir (`$CLAUDE_CONFIG_DIR` or `~/.claude`, links resolved) when it lies inside the scanned
+  tree, so `node_modules`, `.venv` and caches in session data and backups stay. Venvs there still
+  keep the uv interpreters they use. Tier 3's removal of leftover agent worktrees is unchanged, also
+  for a repo inside that dir
+- `scripts/disk-cleanup.sh archive`: a session that is still open in a running Claude process keeps
+  its subagent transcripts, however long it has been idle, and one resumed while it is being packed
+  keeps them too. Only `--transcripts` checked for a running process before
+- `scripts/disk-cleanup.sh archive`, also with `--transcripts`: an empty or truncated session record
+  of a running process no longer hides its session. Nothing is packed while there is one, and the
+  output names the file
 - `scripts/disk-cleanup.sh` Tier 4's check for users of `~/.local/share/uv/python`: a dry run of
   Tiers 3 and 4 now skips the venvs of agent worktrees Tier 3 would remove, so it reports what a
   real run does; the venv scan follows `WORKSPACES` or `HOME` when either is a symlink (`find -H`).
