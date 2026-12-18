@@ -63,6 +63,14 @@ git config --global commit.template ~/.gitmessage
 if [[ -d "$WORKSPACES_DIR" ]]; then
   chmod +x "$DOTFILES_DIR/scripts/disk-cleanup.sh"
   ln -sf "$DOTFILES_DIR/scripts/disk-cleanup.sh" "$WORKSPACES_DIR/disk-cleanup.sh"
+  # VS Code settings for a window opened on /workspaces. Copied only if no file is
+  # there (not symlinked): VS Code writes workspace settings to this file.
+  # Non-fatal: a failure only prints a warning, the steps below still run.
+  if [[ ! -e "$WORKSPACES_DIR/.vscode/settings.json" ]]; then
+    { mkdir -p "$WORKSPACES_DIR/.vscode" &&
+      cp "$DOTFILES_DIR/.config/workspaces/settings.json" "$WORKSPACES_DIR/.vscode/settings.json"; } 2>/dev/null ||
+      echo "warning: VS Code settings not copied to $WORKSPACES_DIR/.vscode/settings.json" >&2
+  fi
 fi
 
 # Repair the offload symlinks disk-cleanup.sh plants (~/.cache/ms-playwright,

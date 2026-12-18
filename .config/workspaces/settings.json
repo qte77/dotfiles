@@ -1,0 +1,35 @@
+{
+  // /workspaces holds many repos on a slow, nearly full disk: keep VS Code from
+  // watching, indexing or scanning generated trees and session data.
+  "files.watcherExclude": {
+    "**/.git/objects/**": true,
+    "**/.git/subtree-cache/**": true,
+    "**/node_modules/**": true,
+    "**/.venv/**": true,
+    "**/__pycache__/**": true,
+    "**/.pytest_cache/**": true,
+    "**/.mypy_cache/**": true,
+    "**/.ruff_cache/**": true,
+    "**/.next/**": true,
+    "**/.turbo/**": true,
+    "**/target/**": true,
+    "**/.claude/worktrees/**": true,
+    "**/.claude-files/**": true,
+    "**/.claude-archive/**": true,
+    "**/.codespaces/**": true
+  },
+  "search.exclude": {
+    "**/node_modules": true,
+    "**/.venv": true,
+    "**/__pycache__": true,
+    "**/.next": true,
+    "**/.turbo": true,
+    "**/target": true,
+    "**/.claude/worktrees": true,
+    "**/.claude-files": true,
+    "**/.claude-archive": true,
+    "**/.codespaces": true
+  },
+  "search.followSymlinks": false,
+  "npm.autoDetect": "off"
+}
