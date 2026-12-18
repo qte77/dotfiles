@@ -34,7 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pinned install that no longer imports, and ignores uv config files (`--no-config`); never touches
   the system Python; a failure only warns. Tests with stubbed `uv` and `python3.13`, and the SDK
   probe on a real interpreter, in `tests/test_install_agent_sdk.py`
-- `.github/dependabot.yml`: weekly Dependabot version updates for GitHub Actions (one grouped PR)
+- `.github/dependabot.yml`: monthly Dependabot version updates for GitHub Actions (one grouped PR)
   with a 7-day cooldown. The `qte77/.github` `lint-md-links.yml` pin is listed in `cooldown.exclude`
   so a new qte77/.github Release does not hold that bump back
 - `.claude/hooks/rm-guard.py` (PreToolUse, Bash, fails closed): `rm`/`rmdir` run without a prompt only inside the scratch roots `/tmp`, `/home/vscode/wt` and `/home/vscode/cdpb`, `mkdir` also inside `/workspaces`, `rm -rf` of tool caches inside those roots and `/workspaces`; a relative `rm`, `rmdir` or `mv` target is denied, everything else asks. Policy in `.claude/hooks/rm-guard.md`, regression matrix `bash .claude/hooks/rm-guard-test.sh`; matching allow rules and a `Bash(mv:*)` ask rule in `.claude/settings.json`.
