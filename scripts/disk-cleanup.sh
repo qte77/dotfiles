@@ -65,7 +65,10 @@
 #
 # Env: WORKSPACES=<dir> tree to scan (default /workspaces; HOME paths are still
 #      purged), OFFLOAD_ROOT=<dir> offload target (default /tmp/devcache),
-#      ARCHIVE_DIR=<dir> archive target (default $WORKSPACES/.claude-archive)
+#      ARCHIVE_DIR=<dir> archive target (default $WORKSPACES/.claude-archive),
+#      SESSION_IDLE_H=<hours> archive only sessions idle this long (whole
+#      number, default 168), CLAUDE_CONFIG_DIR=<dir> Claude Code's config dir
+#      (default ~/.claude)
 #
 # /tmp is wiped when the codespace stops and a dangling link makes writes fail,
 # so add to ~/.bashrc:  /workspaces/disk-cleanup.sh repair >/dev/null 2>&1 || true

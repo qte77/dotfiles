@@ -127,6 +127,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `scripts/disk-cleanup.sh --help` lists `SESSION_IDLE_H` and `CLAUDE_CONFIG_DIR` with the other
+  environment variables
 - `scripts/disk-cleanup.sh` Tier 1 no longer deletes `~/.cache/codeburn`, also not while codeburn runs
 - `scripts/disk-cleanup.sh` Tiers 3 and 4 skip Claude Code's config dir (`$CLAUDE_CONFIG_DIR` or
   `~/.claude`, links resolved) when it lies inside the scanned tree, so `node_modules`, `.venv` and

@@ -631,3 +631,12 @@ def test_tier_1_keeps_the_codeburn_cache(tmp_path):
     assert r.returncode == 0, r.stderr
     assert (cache / "daily.json").exists()
     assert not pip.exists()
+
+
+def test_help_lists_every_environment_variable(tmp_path):
+    r = run(tmp_path, "--help")
+    assert r.returncode == 0, r.stderr
+    for name in (
+        "WORKSPACES", "OFFLOAD_ROOT", "ARCHIVE_DIR", "SESSION_IDLE_H", "CLAUDE_CONFIG_DIR",
+    ):
+        assert f"{name}=<" in r.stdout
