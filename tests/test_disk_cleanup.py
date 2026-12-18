@@ -568,3 +568,54 @@ def test_archive_subagents_keeps_a_session_resumed_while_packing(tmp_path):
     assert (reg / "1.json").exists()
     assert (sub / "agent-a.jsonl").exists()
     assert subagent_archives(tmp_path) == []
+
+
+def stale_node_modules(parent):
+    nm = parent / "node_modules"
+    nm.mkdir(parents=True)
+    os.utime(nm, (OLD, OLD))
+    return nm
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_tiers_3_and_4_skip_a_claude_dir_inside_the_scanned_tree(tmp_path, linked):
+    interp = uv_python(tmp_path)
+    claude = tmp_path / "ws" / "claude-data"
+    kept_nm = stale_node_modules(claude / "backup" / "proj")
+    kept_venv = claude / "backup" / "proj" / ".venv"
+    make_venv(kept_venv, interp)
+    os.utime(kept_venv, (OLD, OLD))
+    gone = stale_node_modules(tmp_path / "ws" / "other")
+    configured = claude
+    if linked:
+        configured = tmp_path / "claude-link"
+        configured.symlink_to(claude)
+    r = run(
+        tmp_path, "--no-sizes", "3", "4",
+        path=stub_tools(tmp_path)[0],
+        extra_env={"CLAUDE_CONFIG_DIR": str(configured)},
+    )
+    assert r.returncode == 0, r.stderr
+    assert kept_nm.exists()
+    assert kept_venv.exists()
+    assert not gone.exists()
+    # The skipped venv still counts as a user of the uv interpreters.
+    assert (tmp_path / "home/.local/share/uv/python").exists()
+
+
+def test_tier_3_skips_the_claude_dir_when_the_tree_root_is_a_link_with_a_slash(tmp_path):
+    real = tmp_path / "real-ws"
+    kept = stale_node_modules(real / "claude-data" / "backup")
+    gone = stale_node_modules(real / "other")
+    (tmp_path / "ws").symlink_to(real)
+    r = run(
+        tmp_path, "--no-sizes", "3",
+        path=stub_tools(tmp_path)[0],
+        extra_env={
+            "WORKSPACES": f"{tmp_path / 'ws'}/",
+            "CLAUDE_CONFIG_DIR": str(real / "claude-data"),
+        },
+    )
+    assert r.returncode == 0, r.stderr
+    assert kept.exists()
+    assert not gone.exists()

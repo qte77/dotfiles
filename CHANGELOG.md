@@ -127,6 +127,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `scripts/disk-cleanup.sh` Tiers 3 and 4 skip Claude Code's config dir (`$CLAUDE_CONFIG_DIR` or
+  `~/.claude`, links resolved) when it lies inside the scanned tree, so `node_modules`, `.venv` and
+  caches in session data and backups stay. Venvs there still keep the uv interpreters they use
 - `scripts/disk-cleanup.sh archive`: a session that is still open in a running Claude process keeps
   its subagent transcripts, however long it has been idle, and one resumed while it is being packed
   keeps them too. Only `--transcripts` checked for a running process before

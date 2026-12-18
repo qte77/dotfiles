@@ -41,6 +41,7 @@
 #        process uses them, or when that check fails
 #   all  2 3 4
 #   Repos in use (live process, or changed within ACTIVE_AGE_H) are skipped.
+#   Tiers 3 and 4 also leave Claude Code's config dir alone, backups included.
 #
 # Flags
 #   -n, --dry-run  show what would go, change nothing (sizes each path)
@@ -593,13 +594,27 @@ status_path() {
 # would otherwise have its __pycache__ dirs picked by Tier 3, which keeps venvs.
 ARTIFACT_NAMES=(node_modules .venv __pycache__ .pytest_cache .mypy_cache .ruff_cache target .next .turbo)
 
+# Claude Code's config dir holds session data and backups, not builds to redo, so
+# the artifact scan skips it when it lies inside the scanned tree. Both paths are
+# resolved to compare them, then the result is spelled the way find prints it.
+# Prints nothing when the dir is elsewhere.
+claude_dir_in_tree() {
+  local c w
+  c=$(readlink -f -- "$CLAUDE_DIR") && w=$(readlink -f -- "$WORKSPACES") || return 0
+  [[ "$c" == "$w"/* ]] && printf '%s%s' "${WORKSPACES%/}" "${c#"$w"}"
+  return 0
+}
+
 find_artifacts() {
-  local name_expr=() n
+  local name_expr=() skip=() claude n
+  claude=$(claude_dir_in_tree)
+  [[ -n "$claude" ]] && skip=( -o -path "$claude" )
   for n in "${ARTIFACT_NAMES[@]}"; do name_expr+=( -o -name "$n" ); done
   name_expr=( "${name_expr[@]:1}" )   # drop the leading -o
   find "$WORKSPACES" -xdev \
     \( -path "${WORKSPACES}/.codespaces" -o -name .git -o -name '.disk-cleanup-trash.*' \
-       -o -path '*/.claude/worktrees' -o -name site-packages \) -prune -o \
+       -o -path '*/.claude/worktrees' -o -name site-packages \
+       ${skip[@]+"${skip[@]}"} \) -prune -o \
     -type d \( "${name_expr[@]}" \) -prune -print0 2>/dev/null
 }
 
