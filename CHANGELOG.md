@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `.github/workflows/contact-data.yml`: CI fails when a new commit holds an email address or
+  phone number, in its author, message or added lines
 - `.config/workspaces/settings.json`: VS Code settings for a window opened on `/workspaces`, with
   file-watcher and search excludes for generated trees and session data. `install.sh` copies them to
   `/workspaces/.vscode/settings.json` only if no file is there. See README "VS Code settings for
