@@ -133,6 +133,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `.claude/settings.json` names the plugin marketplace `qte77-claude-code-plugins`, the `name` in
+  qte77/claude-code-plugins' `marketplace.json`, and adds it under `extraKnownMarketplaces`. The old
+  name `qte77-claude-code-utils` no longer resolves on a fresh machine, so its 5 plugins did not
+  install
+- `.claude/settings.json`: the `rm-guard.py` and `due-check.py` hook commands use
+  `"$HOME/.claude/hooks/..."` instead of `/home/vscode/.claude/hooks/...`, so they run for any user.
+  If `rm-guard.py` is missing, `python3` exits 2, which still blocks the tool call
 - `scripts/disk-cleanup.sh --help` lists `SESSION_IDLE_H` and `CLAUDE_CONFIG_DIR` with the other
   environment variables
 - `scripts/disk-cleanup.sh` Tier 1 no longer deletes `~/.cache/codeburn`, also not while codeburn runs

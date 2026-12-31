@@ -10,7 +10,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -I /home/vscode/.claude/hooks/rm-guard.py",
+            "command": "python3 -I \"$HOME/.claude/hooks/rm-guard.py\"",
             "timeout": 30,
             "onFailure": "block"
           }
@@ -23,7 +23,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -I /home/vscode/.claude/hooks/due-check.py",
+            "command": "python3 -I \"$HOME/.claude/hooks/due-check.py\"",
             "timeout": 10
           }
         ]
@@ -35,11 +35,11 @@
     "pr": "Generated with Claude <noreply@anthropic.com>"
   },
   "enabledPlugins": {
-    "cc-meta@qte77-claude-code-utils": true,
-    "commit-helper@qte77-claude-code-utils": true,
-    "docs-governance@qte77-claude-code-utils": true,
-    "codebase-tools@qte77-claude-code-utils": true,
-    "workspace-sandbox@qte77-claude-code-utils": true
+    "cc-meta@qte77-claude-code-plugins": true,
+    "commit-helper@qte77-claude-code-plugins": true,
+    "docs-governance@qte77-claude-code-plugins": true,
+    "codebase-tools@qte77-claude-code-plugins": true,
+    "workspace-sandbox@qte77-claude-code-plugins": true
   },
   "permissions": {
     "allow": [
@@ -66,5 +66,13 @@
       "Bash(rmdir /home/vscode/wt/*)",
       "Bash(rmdir /tmp/*)"
     ]
+  },
+  "extraKnownMarketplaces": {
+    "qte77-claude-code-plugins": {
+      "source": {
+        "source": "github",
+        "repo": "qte77/claude-code-plugins"
+      }
+    }
   }
 }
