@@ -31,6 +31,10 @@ This means Claude Code can run before or after dotfiles — credentials, session
 
 `.claude.json` and `settings.json` are seeded via no-clobber copy, not symlinked — Claude Code rewrites both via temp+rename, which replaces a file symlink with a regular file and silently breaks it on first write (see [qte77/claude-code-plugins#199](https://github.com/qte77/claude-code-plugins/issues/199) failure mode 1). `hooks/` stays a symlink since directories aren't affected by that failure mode.
 
+### Claude settings that differ from the repository
+
+On both paths `settings.json` is seeded once and never overwritten, so later changes to `.claude/settings.json` don't reach a machine that already has the file. When the two files differ, `install.sh` prints a warning with a `diff -u` command to review them, and leaves the local file as it is. Copy the wanted changes by hand.
+
 ### Claude Agent SDK for security-guidance
 
 The security-guidance plugin's hooks run on the first `python3.13` on `PATH` and build their own

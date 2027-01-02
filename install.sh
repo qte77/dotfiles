@@ -30,17 +30,19 @@ done
 # merge its contents into .claude-files before replacing with a symlink.
 # cp -rn = no-clobber, so existing .claude-files content wins on conflict.
 if [[ "${CODESPACES:-}" == "true" ]]; then
-  mkdir -p /workspaces/.claude-files
+  CLAUDE_FILES="$WORKSPACES_DIR/.claude-files"
+  mkdir -p "$CLAUDE_FILES"
   # Preserve any existing ~/.claude content (e.g. from Claude Code init)
   if [[ -d "$HOME/.claude" && ! -L "$HOME/.claude" ]]; then
-    cp -rn "$HOME/.claude/." /workspaces/.claude-files/
-    mv "$HOME/.claude" /workspaces/.claude-files/.claude.bak
+    cp -rn "$HOME/.claude/." "$CLAUDE_FILES/"
+    mv "$HOME/.claude" "$CLAUDE_FILES/.claude.bak"
   fi
   # Layer dotfiles defaults (no-clobber: won't overwrite runtime files)
-  cp -rn "$DOTFILES_DIR/.claude/." /workspaces/.claude-files/
+  cp -rn "$DOTFILES_DIR/.claude/." "$CLAUDE_FILES/"
   # -n: don't dereference an existing ~/.claude dir-symlink — without it a
   # re-run plants a self-referential .claude-files/.claude-files loop inside
-  ln -sfn /workspaces/.claude-files "$HOME/.claude"
+  ln -sfn "$CLAUDE_FILES" "$HOME/.claude"
+  CLAUDE_SETTINGS="$CLAUDE_FILES/settings.json"
 else
   mkdir -p "$HOME/.claude"
   # Copy (not symlink) — Claude Code rewrites these via temp+rename, which
@@ -50,6 +52,13 @@ else
   cp -n "$DOTFILES_DIR/.claude/.claude.json" "$HOME/.claude/.claude.json" 2>/dev/null || true
   cp -n "$DOTFILES_DIR/.claude/settings.json" "$HOME/.claude/settings.json" 2>/dev/null || true
   ln -sfn "$DOTFILES_DIR/.claude/hooks" "$HOME/.claude/hooks"
+  CLAUDE_SETTINGS="$HOME/.claude/settings.json"
+fi
+# Seeded once and never overwritten, so later repository changes (deny rules, for example)
+# don't reach this file. Say so when it differs; the local file stays as it is.
+if [[ -e "$CLAUDE_SETTINGS" ]] && ! cmp -s "$CLAUDE_SETTINGS" "$DOTFILES_DIR/.claude/settings.json"; then
+  echo "warning: $CLAUDE_SETTINGS differs from $DOTFILES_DIR/.claude/settings.json; kept as is." \
+    "To review: diff -u \"$CLAUDE_SETTINGS\" \"$DOTFILES_DIR/.claude/settings.json\"" >&2
 fi
 
 # Copy (not symlink) — WakaTime extension writes to this file directly

@@ -133,6 +133,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `install.sh`: when the Claude `settings.json` already exists and differs from `.claude/settings.json`,
+  it prints a warning with a `diff -u` command to review the difference. The local file stays as it
+  is. Before, later repository changes such as deny rules never reached a machine that had the file,
+  and nothing said so. Covers both paths: `~/.claude/settings.json`, and in Codespaces
+  `/workspaces/.claude-files/settings.json` (now under `$WORKSPACES_DIR`, default `/workspaces`)
+  (#80)
 - `.claude/settings.json` names the plugin marketplace `qte77-claude-code-plugins`, the `name` in
   qte77/claude-code-plugins' `marketplace.json`, and adds it under `extraKnownMarketplaces`. The old
   name `qte77-claude-code-utils` no longer resolves on a fresh machine, so its 5 plugins did not
